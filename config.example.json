@@ -1,0 +1,18 @@
+{
+  "addr": ":8787",
+  "workdir": "./data/work",
+  "database": {
+    "host": "127.0.0.1",
+    "port": 5435,
+    "user": "rebench",
+    "password": "rebench_pass",
+    "dbname": "rebench",
+    "sslmode": "disable"
+  },
+  "llm": {
+    "provider": "openai",
+    "api_key": "",
+    "base_url": "",
+    "model": ""
+  }
+}

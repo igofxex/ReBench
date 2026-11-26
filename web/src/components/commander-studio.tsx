@@ -1,0 +1,486 @@
+"use client";
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import {
+  CheckCircle2,
+  ExternalLink,
+  Layers,
+  Loader2,
+  RefreshCw,
+  Send,
+  Sparkles,
+  Trash2,
+  XCircle,
+} from "lucide-react";
+import {
+  clearClaudeCodeMessages,
+  getClaudeCodeMessages,
+  getClaudeCodeStatus,
+  getTaskGraph,
+  listTasks,
+  sendClaudeCodeChat,
+  testClaudeCodeConnection,
+} from "@/lib/api";
+import { extractNodeText, formatTime } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
+import type {
+  ClaudeCodeStatus,
+  CommanderMessage,
+  GraphOverview,
+  Task,
+  TestClaudeCodeResult,
+} from "@/lib/types";
+import { Markdown } from "./markdown";
+import { StatusBadge } from "./status-badge";
+
+export function CommanderStudio() {
+  const { t } = useI18n();
+
+  const [status, setStatus] = useState<ClaudeCodeStatus | null>(null);
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const [selectedTaskId, setSelectedTaskId] = useState<number>(0);
+  const [boundGraph, setBoundGraph] = useState<GraphOverview | null>(null);
+
+  const [messages, setMessages] = useState<CommanderMessage[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [sending, setSending] = useState(false);
+  const [input, setInput] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const [testing, setTesting] = useState(false);
+  const [testRes, setTestRes] = useState<TestClaudeCodeResult | null>(null);
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  const loadHeaderAndTasks = useCallback(async () => {
+    const [stRes, tRes] = await Promise.allSettled([getClaudeCodeStatus(), listTasks()]);
+    if (stRes.status === "fulfilled") setStatus(stRes.value);
+    if (tRes.status === "fulfilled") setTasks(tRes.value);
+  }, []);
+
+  const loadScopeData = useCallback(async (tid: number) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [msgs, graph] = await Promise.all([
+        getClaudeCodeMessages(tid),
+        tid > 0 ? getTaskGraph(tid).catch(() => null) : Promise.resolve(null),
+      ]);
+      setMessages(msgs);
+      setBoundGraph(graph);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load Claude Code session");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadHeaderAndTasks();
+  }, [loadHeaderAndTasks]);
+
+  useEffect(() => {
+    void loadScopeData(selectedTaskId);
+  }, [selectedTaskId, loadScopeData]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages.length]);
+
+  const handleSend = async (rawText: string) => {
+    const trimmed = rawText.trim();
+    if (!trimmed || sending) return;
+    setSending(true);
+    setError(null);
+
+    const optimistic: CommanderMessage = {
+      id: Date.now(),
+      task_id: selectedTaskId > 0 ? selectedTaskId : null,
+      role: "user",
+      agent_kind: "claudecode",
+      content: trimmed,
+      created_at: new Date().toISOString(),
+    };
+    setMessages((prev) => [...prev, optimistic]);
+    setInput("");
+
+    try {
+      const res = await sendClaudeCodeChat(trimmed, selectedTaskId);
+      if (res.messages && res.messages.length > 0) {
+        setMessages(res.messages);
+      } else {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: Date.now() + 1,
+            task_id: selectedTaskId > 0 ? selectedTaskId : null,
+            role: "assistant",
+            agent_kind: "claudecode",
+            content: res.reply,
+            created_at: new Date().toISOString(),
+          },
+        ]);
+      }
+      await loadHeaderAndTasks();
+      if (selectedTaskId > 0) {
+        const freshGraph = await getTaskGraph(selectedTaskId).catch(() => null);
+        if (freshGraph) setBoundGraph(freshGraph);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to chat with Claude Code");
+      setInput(trimmed);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleClear = async () => {
+    if (!window.confirm(t("cc.clearConfirm"))) return;
+    try {
+      await clearClaudeCodeMessages(selectedTaskId);
+      setMessages([]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to clear thread");
+    }
+  };
+
+  const handleTest = async () => {
+    setTesting(true);
+    setTestRes(null);
+    try {
+      const res = await testClaudeCodeConnection();
+      setTestRes(res);
+    } catch (err) {
+      setTestRes({
+        ok: false,
+        base_url: status?.base_url ?? "",
+        model: status?.model ?? "",
+        latency_ms: 0,
+        error: err instanceof Error ? err.message : "Connectivity check failed",
+      });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const facts = useMemo(
+    () => (boundGraph?.recent_facts ?? []).filter((f) => f.state !== "origin"),
+    [boundGraph],
+  );
+  const conclusions = boundGraph?.conclusions ?? [];
+
+  // Extract task links mentioned in assistant replies (e.g. /tasks/detail?id=68 or task_id: 68)
+  const extractTaskIds = (text: string): number[] => {
+    const ids = new Set<number>();
+    const reRoute = /\/tasks\/(?:detail|report)\?id=(\d+)/g;
+    let m: RegExpExecArray | null;
+    while ((m = reRoute.exec(text)) !== null) {
+      const n = Number(m[1]);
+      if (n > 0) ids.add(n);
+    }
+    return Array.from(ids);
+  };
+
+  return (
+    <div className="flex flex-col gap-4 min-h-[calc(100vh-5.5rem)]">
+      {/* Header */}
+      <div className="rounded-xl border border-border bg-card p-4 shadow-xs">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-teal-50 text-primary dark:bg-teal-500/15">
+                <Sparkles className="h-4 w-4" />
+              </span>
+              <h1 className="text-lg font-semibold tracking-tight">{t("cc.title")}</h1>
+            </div>
+            <p className="text-xs text-muted-foreground max-w-3xl">{t("cc.subtitle")}</p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleTest}
+              disabled={testing}
+              className="inline-flex items-center gap-1.5 rounded-md border border-teal-500/40 bg-teal-50/60 px-3 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-100 dark:bg-teal-500/15 dark:text-teal-200 cursor-pointer disabled:opacity-50"
+            >
+              {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+              {t("cc.testConn")}
+            </button>
+            <button
+              type="button"
+              onClick={() => void loadScopeData(selectedTaskId)}
+              className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium hover:bg-accent cursor-pointer"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              {t("common.refresh")}
+            </button>
+            <button
+              type="button"
+              onClick={handleClear}
+              disabled={messages.length === 0}
+              className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/35 bg-rose-50/70 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 dark:bg-rose-500/15 dark:text-rose-300 disabled:opacity-40 cursor-pointer"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              {t("cc.clearChat")}
+            </button>
+          </div>
+        </div>
+
+        {/* Status Pills */}
+        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/70 pt-3 font-mono text-[11px]">
+          <span className="rounded-md border border-border bg-muted/40 px-2 py-0.5 text-muted-foreground">
+            Endpoint: <span className="text-foreground">{status?.base_url || "(unconfigured)"}</span>
+          </span>
+          <span className="rounded-md border border-border bg-muted/40 px-2 py-0.5 text-muted-foreground">
+            Model: <span className="text-foreground font-semibold">{status?.model || "-"}</span>
+          </span>
+          <span
+            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 ${
+              status?.has_api_key
+                ? "border-emerald-500/35 bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
+                : "border-rose-500/35 bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300"
+            }`}
+          >
+            {status?.has_api_key ? <CheckCircle2 className="h-3 w-3" /> : <XCircle className="h-3 w-3" />}
+            API Key: {status?.has_api_key ? `${status.active_profile || "configured"} (${status.api_key_hint || "active"})` : "missing"}
+          </span>
+          {testRes && (
+            <span
+              className={`rounded-md border px-2 py-0.5 ${
+                testRes.ok
+                  ? "border-emerald-500/40 bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
+                  : "border-rose-500/40 bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300"
+              }`}
+            >
+              {testRes.ok ? `LIVE OK (${testRes.latency_ms}ms): ${testRes.reply}` : testRes.error}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Main Split Workspace */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 flex-1 min-h-[540px]">
+        {/* Left Context & Scope Selector */}
+        <aside className="lg:col-span-4 flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5 shadow-xs overflow-hidden">
+          <div className="space-y-2">
+            <label className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+              <Layers className="h-3.5 w-3.5 text-primary" />
+              {t("cc.scopeTask")}
+            </label>
+            <select
+              value={String(selectedTaskId)}
+              onChange={(e) => setSelectedTaskId(Number(e.target.value) || 0)}
+              className="w-full rounded-md border border-input bg-background px-2.5 py-2 text-xs font-medium text-foreground focus:border-ring focus:outline-none"
+            >
+              <option value="0">{t("cc.scopeGlobal")}</option>
+              {tasks.map((tk) => (
+                <option key={tk.id} value={String(tk.id)}>
+                  #{tk.id} · {tk.title} ({tk.status})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {selectedTaskId > 0 && boundGraph?.task && (
+            <div className="rounded-lg border border-border bg-muted/25 p-2.5 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold truncate">#{boundGraph.task.id} {boundGraph.task.title}</span>
+                <StatusBadge status={boundGraph.task.status} />
+              </div>
+              <p className="text-[11px] text-muted-foreground line-clamp-3">{boundGraph.task.goal}</p>
+              <div className="flex items-center gap-2 pt-1">
+                <Link
+                  href={`/tasks/detail?id=${boundGraph.task.id}`}
+                  className="inline-flex items-center gap-1 rounded border border-border bg-card px-2 py-0.5 text-[11px] hover:bg-accent"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  工作台
+                </Link>
+                <Link
+                  href={`/tasks/report?id=${boundGraph.task.id}`}
+                  className="inline-flex items-center gap-1 rounded border border-teal-500/35 bg-teal-50/70 px-2 py-0.5 text-[11px] text-teal-800 hover:bg-teal-100 dark:bg-teal-500/15 dark:text-teal-200"
+                >
+                  {t("tasks.reportLink")}
+                </Link>
+              </div>
+            </div>
+          )}
+
+          {/* Facts & Conclusions Preview */}
+          <div className="flex-1 overflow-y-auto space-y-2 border-t border-border pt-2.5">
+            <div className="text-[11px] font-semibold text-muted-foreground">{t("cc.contextPanel")}</div>
+            {selectedTaskId === 0 ? (
+              <div className="space-y-1.5">
+                {tasks.slice(0, 8).map((tk) => (
+                  <button
+                    key={tk.id}
+                    type="button"
+                    onClick={() => setSelectedTaskId(tk.id)}
+                    className="flex w-full items-center justify-between gap-2 rounded-lg border border-border bg-background px-2.5 py-2 text-left hover:bg-accent/60 transition-colors cursor-pointer"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-medium">#{tk.id} {tk.title}</div>
+                      <div className="truncate text-[10px] text-muted-foreground">{tk.goal}</div>
+                    </div>
+                    <StatusBadge status={tk.status} />
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {conclusions.map((c) => {
+                  const info = extractNodeText(c.payload);
+                  return (
+                    <div key={c.id} className="rounded-md border border-emerald-500/35 bg-emerald-50/60 p-2 text-[11px] dark:bg-emerald-500/10">
+                      <div className="font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                        Conclusion #{c.id}
+                      </div>
+                      <div className="mt-0.5 text-foreground line-clamp-3">{info.body || info.title}</div>
+                    </div>
+                  );
+                })}
+                {facts.map((f) => {
+                  const info = extractNodeText(f.payload);
+                  return (
+                    <div key={f.id} className="rounded-md border border-border bg-background p-2 text-[11px]">
+                      <div className="font-mono text-[10px] text-primary font-semibold">Fact #{f.id}</div>
+                      <div className="mt-0.5 text-foreground line-clamp-3">{info.body || info.title}</div>
+                    </div>
+                  );
+                })}
+                {facts.length === 0 && conclusions.length === 0 && (
+                  <p className="text-[11px] text-muted-foreground">{t("common.noData")}</p>
+                )}
+              </div>
+            )}
+          </div>
+        </aside>
+
+        {/* Right Interactive Chat */}
+        <section className="lg:col-span-8 flex flex-col rounded-xl border border-border bg-card shadow-xs overflow-hidden min-h-[540px]">
+          <div className="flex flex-wrap gap-1.5 border-b border-border bg-secondary/35 px-3.5 py-2.5">
+            {[
+              t("cc.quickFacts"),
+              t("cc.quickDebug"),
+              t("cc.quickDispatch"),
+              t("cc.quickAudit"),
+            ].map((q) => (
+              <button
+                key={q}
+                type="button"
+                disabled={sending}
+                onClick={() => void handleSend(q)}
+                className="rounded-full border border-teal-500/35 bg-background px-2.5 py-1 text-[11px] font-medium text-teal-800 dark:text-teal-300 hover:bg-accent transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                {q}
+              </button>
+            ))}
+          </div>
+
+          <div ref={scrollRef} className="flex-1 overflow-y-auto p-4 space-y-3 bg-background/50">
+            {loading ? (
+              <div className="flex h-full items-center justify-center py-12 font-mono text-xs text-muted-foreground">
+                <Loader2 className="mr-2 h-4 w-4 animate-spin text-primary" />
+                {t("common.loading")}
+              </div>
+            ) : messages.length === 0 ? (
+              <div className="flex h-full flex-col items-center justify-center py-14 text-center space-y-2">
+                <Sparkles className="h-7 w-7 text-primary/60" />
+                <p className="text-xs text-muted-foreground max-w-md">{t("cc.placeholder")}</p>
+              </div>
+            ) : (
+              messages.map((m) => {
+                const taskLinks = m.role === "assistant" ? extractTaskIds(m.content) : [];
+                return (
+                  <div
+                    key={m.id}
+                    className={`rb-enter rounded-xl border p-3.5 text-xs leading-relaxed ${
+                      m.role === "user"
+                        ? "ml-10 border-teal-500/35 bg-teal-50/75 text-foreground dark:bg-teal-500/15"
+                        : "mr-6 border-border bg-card text-foreground shadow-2xs"
+                    }`}
+                  >
+                    <div className="mb-1.5 flex items-center justify-between font-mono text-[10px] text-muted-foreground">
+                      <span
+                        className={
+                          m.role === "user"
+                            ? "font-semibold text-teal-700 dark:text-teal-300"
+                            : "font-semibold text-emerald-700 dark:text-emerald-300"
+                        }
+                      >
+                        {m.role === "user" ? t("wb.right.operator") : t("cc.agentTag")}
+                      </span>
+                      <span>{formatTime(m.created_at)}</span>
+                    </div>
+                    {m.role === "assistant" ? (
+                      <>
+                        <Markdown text={m.content} compact />
+                        {taskLinks.length > 0 && (
+                          <div className="mt-2.5 flex flex-wrap gap-2 border-t border-border/70 pt-2">
+                            {taskLinks.map((tid) => (
+                              <Link
+                                key={tid}
+                                href={`/tasks/detail?id=${tid}`}
+                                className="inline-flex items-center gap-1 rounded-md border border-teal-500/40 bg-teal-50 px-2.5 py-1 font-mono text-[11px] font-medium text-teal-800 hover:bg-teal-100 dark:bg-teal-500/15 dark:text-teal-200"
+                              >
+                                <ExternalLink className="h-3 w-3" />
+                                打开派发任务 #{tid}
+                              </Link>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{m.content}</div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleSend(input);
+            }}
+            className="shrink-0 border-t border-border bg-card p-3.5 space-y-2"
+          >
+            {error && (
+              <div className="rounded border border-rose-500/40 bg-rose-50 px-3 py-1.5 font-mono text-[11px] text-rose-700 dark:bg-rose-500/15 dark:text-rose-300">
+                {error}
+              </div>
+            )}
+            <div className="flex gap-2">
+              <textarea
+                rows={2}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void handleSend(input);
+                  }
+                }}
+                placeholder={t("cc.placeholder")}
+                className="min-w-0 flex-1 resize-none rounded-lg border border-input bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={sending || !input.trim()}
+                className="inline-flex items-center gap-1.5 self-end rounded-lg bg-primary px-4 py-2.5 font-mono text-xs font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              >
+                {sending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                {t("cc.send")}
+              </button>
+            </div>
+          </form>
+        </section>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,44 @@
+# Binaries & build artifacts
+/rebench
+/rebench.exe
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+benchmarks/l1_cipher/l1_cipher
+benchmarks/l1_cipher/l1_cipher.unstripped
+
+# Embedded UI dist (populated by build.bat / build.sh; keep .gitkeep for go:embed)
+/webui/dist/*
+!/webui/dist/.gitkeep
+
+# Frontend dependencies & build outputs
+web/node_modules/
+web/.next/
+web/out/
+
+# Runtime workspace, uploaded samples, backups & database dumps
+/data/
+*-backup-*/
+*.db
+*.sqlite
+*.sqlite3
+*.sql
+!db/schema.sql
+*.dump
+*.bak
+
+# Local secrets & configuration overrides
+.env
+.env.*
+!.env.example
+config.json
+*.local.json
+*.local.yaml
+
+# Logs, temporary & OS metadata
+*.log
+.DS_Store
+Thumbs.db

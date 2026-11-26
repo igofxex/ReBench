@@ -1,0 +1,321 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+
+	"rebench/agent"
+	"rebench/db"
+	"rebench/guard"
+	"rebench/mcp"
+	"rebench/sandbox"
+	"rebench/server"
+	"rebench/webui"
+)
+
+const defaultPGDSN = "postgres://rebench:rebench_pass@127.0.0.1:5435/rebench?sslmode=disable"
+
+func main() {
+	// Align CWD to executable directory when double-clicked with no args.
+	doubleClicked := len(os.Args) == 1 && runtime.GOOS == "windows"
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		if doubleClicked {
+			_ = os.Chdir(exeDir)
+		}
+		loadDotEnv(filepath.Join(exeDir, ".env"))
+	}
+	loadDotEnv(".env")
+	loadConfigJSON("config.json")
+
+	addrDefault := envOr("REBENCH_ADDR", ":8787")
+	dsnDefault := envOr("REBENCH_PG_DSN", defaultPGDSN)
+	workDirDefault := envOr("REBENCH_WORKDIR", "./data/work")
+	uiDirDefault := envOr("REBENCH_UI_DIR", "./web/out")
+	modelDefault := envOr("REBENCH_MODEL", "")
+
+	var (
+		addr        string
+		dsn         string
+		workDir     string
+		uiDir       string
+		useDocker   bool
+		model       string
+		maxTurns    int
+		runTimeout  time.Duration
+		openBrowser bool
+	)
+
+	flag.StringVar(&addr, "addr", addrDefault, "HTTP listen address")
+	flag.StringVar(&dsn, "dsn", dsnDefault, "PostgreSQL DSN (env REBENCH_PG_DSN)")
+	flag.StringVar(&workDir, "workdir", workDirDefault, "Task workspace root directory")
+	flag.StringVar(&uiDir, "ui-dir", uiDirDefault, "Static frontend directory (defaults to embedded UI if absent)")
+	flag.BoolVar(&useDocker, "docker", true, "Use Docker sandbox when available")
+	flag.StringVar(&model, "model", modelDefault, "Default LLM model override")
+	flag.IntVar(&maxTurns, "max-turns", 24, "Default worker max turns per intent")
+	flag.DurationVar(&runTimeout, "run-timeout", 180*time.Second, "Default worker run timeout per intent")
+	flag.BoolVar(&openBrowser, "open", doubleClicked, "Open web UI in default browser on startup")
+	flag.Parse()
+
+	absWorkDir, err := filepath.Abs(workDir)
+	if err != nil {
+		log.Fatalf("resolve workdir %q: %v", workDir, err)
+	}
+	if err := os.MkdirAll(absWorkDir, 0o755); err != nil {
+		log.Fatalf("create workdir %q: %v", absWorkDir, err)
+	}
+
+	initCtx, cancelInit := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelInit()
+
+	database, err := db.Open(initCtx, dsn)
+	if err != nil {
+		log.Fatalf("open database: %v", err)
+	}
+	defer database.Close()
+
+	if err := database.SeedBuiltinRules(initCtx); err != nil {
+		log.Fatalf("seed builtin intercept rules: %v", err)
+	}
+	if err := database.SeedDefaultMCPServers(initCtx); err != nil {
+		log.Fatalf("seed default mcp servers: %v", err)
+	}
+	if err := database.SeedDefaultLLMProfileFromEnv(initCtx); err != nil {
+		log.Printf("[rebench] seed default llm profile: %v", err)
+	}
+
+	envReport := sandbox.InspectEnv(initCtx)
+	effectiveDocker := useDocker && envReport.DockerAvailable
+	log.Printf("[rebench] os=%s arch=%s docker_available=%v use_docker=%v",
+		envReport.OS, envReport.Arch, envReport.DockerAvailable, effectiveDocker)
+
+	broadcaster := server.NewBroadcaster()
+	ptyMgr := sandbox.NewPTYManager()
+	mcpMgr := mcp.NewManager(database)
+	go func() {
+		pCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		mcpMgr.ProbeAll(pCtx)
+	}()
+
+	adapter := &server.InterceptStoreAdapter{DB: database}
+	ic := guard.NewInterceptor(adapter, adapter)
+	if appSettings, stErr := database.GetAppSettings(initCtx); stErr == nil {
+		ic.SetPermissionMode(appSettings.PermissionMode)
+	}
+	g := guard.NewWithInterceptor(ic)
+
+	envProvider := agent.NewProviderFromEnv()
+	provider := agent.NewDynamicProvider(database, envProvider)
+	cfg := agent.AgentConfig{
+		DB:         database,
+		WorkDir:    absWorkDir,
+		PTY:        ptyMgr,
+		Guard:      g,
+		MCP:        mcpMgr,
+		UseDocker:  effectiveDocker,
+		Provider:   provider,
+		Model:      model,
+		MaxTurns:   maxTurns,
+		RunTimeout: runTimeout,
+	}
+
+	engine := server.NewEngine(database, broadcaster, ptyMgr, g, ic, cfg)
+	adapter.Emit = engine.EmitActivity
+
+	// Recover any tasks that were running before a process restart.
+	if tasks, listErr := database.ListTasks(initCtx); listErr == nil {
+		for _, t := range tasks {
+			if t.Status == "running" {
+				if startErr := engine.StartTask(context.Background(), t.ID); startErr != nil {
+					log.Printf("[rebench] recover running task=%d failed: %v", t.ID, startErr)
+				}
+			}
+		}
+	}
+
+	srv := server.NewServer(database, engine, ptyMgr, ic, absWorkDir, webui.FS(uiDir))
+	httpServer := &http.Server{
+		Addr:              addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		log.Printf("[rebench] listening on %s (workdir=%s, ui=%s)", addr, absWorkDir, uiDir)
+		if openBrowser && os.Getenv("REBENCH_NO_OPEN") == "" {
+			go openUIWhenReady(addr)
+		}
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			log.Printf("[rebench] http server error: %v", err)
+		}
+	case <-sigCtx.Done():
+		log.Printf("[rebench] shutdown signal received")
+	}
+
+	shutCtx, cancelShut := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelShut()
+	if err := httpServer.Shutdown(shutCtx); err != nil {
+		log.Printf("[rebench] http shutdown: %v", err)
+	}
+	engine.StopAll()
+	ptyMgr.CloseAll()
+	log.Printf("[rebench] clean shutdown complete")
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func loadDotEnv(path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		if k != "" && os.Getenv(k) == "" {
+			_ = os.Setenv(k, v)
+		}
+	}
+}
+
+func loadConfigJSON(path string) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var cfg struct {
+		Addr     string `json:"addr"`
+		WorkDir  string `json:"workdir"`
+		Database struct {
+			DSN      string `json:"dsn"`
+			Host     string `json:"host"`
+			Port     int    `json:"port"`
+			User     string `json:"user"`
+			Password string `json:"password"`
+			DBName   string `json:"dbname"`
+			SSLMode  string `json:"sslmode"`
+		} `json:"database"`
+		LLM struct {
+			Provider string `json:"provider"`
+			APIKey   string `json:"api_key"`
+			BaseURL  string `json:"base_url"`
+			Model    string `json:"model"`
+		} `json:"llm"`
+	}
+	if json.Unmarshal(raw, &cfg) != nil {
+		return
+	}
+	setIfUnset("REBENCH_ADDR", cfg.Addr)
+	setIfUnset("REBENCH_WORKDIR", cfg.WorkDir)
+	if cfg.Database.DSN != "" {
+		setIfUnset("REBENCH_PG_DSN", cfg.Database.DSN)
+	} else if cfg.Database.Host != "" && cfg.Database.DBName != "" {
+		port := cfg.Database.Port
+		if port == 0 {
+			port = 5432
+		}
+		ssl := cfg.Database.SSLMode
+		if ssl == "" {
+			ssl = "disable"
+		}
+		dsn := "postgres://" + cfg.Database.User + ":" + cfg.Database.Password + "@" + net.JoinHostPort(cfg.Database.Host, itoa(port)) + "/" + cfg.Database.DBName + "?sslmode=" + ssl
+		setIfUnset("REBENCH_PG_DSN", dsn)
+	}
+	setIfUnset("REBENCH_PROVIDER", cfg.LLM.Provider)
+	setIfUnset("REBENCH_MODEL", cfg.LLM.Model)
+	if cfg.LLM.APIKey != "" {
+		if strings.EqualFold(cfg.LLM.Provider, "anthropic") {
+			setIfUnset("ANTHROPIC_API_KEY", cfg.LLM.APIKey)
+			setIfUnset("ANTHROPIC_BASE_URL", cfg.LLM.BaseURL)
+		} else {
+			setIfUnset("OPENAI_API_KEY", cfg.LLM.APIKey)
+			setIfUnset("OPENAI_BASE_URL", cfg.LLM.BaseURL)
+		}
+	}
+}
+
+func setIfUnset(key, val string) {
+	if strings.TrimSpace(val) != "" && os.Getenv(key) == "" {
+		_ = os.Setenv(key, strings.TrimSpace(val))
+	}
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}
+
+func openUIWhenReady(addr string) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	url := "http://" + net.JoinHostPort(host, port)
+	client := &http.Client{Timeout: time.Second}
+	for i := 0; i < 30; i++ {
+		if resp, err := client.Get(url + "/api/health"); err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if runtime.GOOS == "windows" {
+		_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+	}
+}

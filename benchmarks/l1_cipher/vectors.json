@@ -1,0 +1,42 @@
+[
+  {
+    "input": "",
+    "expected": "524531210000"
+  },
+  {
+    "input": "a",
+    "expected": "52453121000132"
+  },
+  {
+    "input": "hello",
+    "expected": "5245312100053b9f880854"
+  },
+  {
+    "input": "rebench_2026",
+    "expected": "52453121000c219f86015530f8e4710481ba"
+  },
+  {
+    "input": "0123456789",
+    "expected": "52453121000a63cbd6570f66a68c7b0d"
+  },
+  {
+    "input": "!@#$%^&*()",
+    "expected": "52453121000a72bac7401e0db6916b1d"
+  },
+  {
+    "input": "The quick brown fox",
+    "expected": "524531210013079281444a26f9d82814d1fefa16774e09e537"
+  },
+  {
+    "input": "AAAAAAAAAAAAAAAA",
+    "expected": "52453121001012bba5257a12d1fa0275f2cdd420582f"
+  },
+  {
+    "input": "deadbeefcafebabe",
+    "expected": "524531210010379f85005936f5dd2055d5e9f7007b0b"
+  },
+  {
+    "input": "multi_round_stream_cipher_test_vector_10",
+    "expected": "5245312100283e8f8810520ce2d4365ad7d3e6156b0b0ee7105e255e1345cb6c59acb350ddd833c988cea776af16"
+  }
+]
