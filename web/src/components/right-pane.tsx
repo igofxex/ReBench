@@ -32,6 +32,7 @@ interface RightPaneProps {
   chatTurns: ChatTurn[];
   chatMode?: "claudecode" | "mainagent";
   onChangeChatMode?: (mode: "claudecode" | "mainagent") => void;
+  chatBusy?: boolean;
   isMaximized?: boolean;
   onToggleMaximize?: () => void;
 }
@@ -47,6 +48,7 @@ export function RightPane({
   chatTurns,
   chatMode = "claudecode",
   onChangeChatMode,
+  chatBusy = false,
   isMaximized,
   onToggleMaximize,
 }: RightPaneProps) {
@@ -88,8 +90,7 @@ export function RightPane({
     }
   };
 
-  const handleChatSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitChatMessage = async () => {
     const msg = chatInput.trim();
     if (!msg || chatSending) return;
     setChatSending(true);
@@ -103,6 +104,11 @@ export function RightPane({
     } finally {
       setChatSending(false);
     }
+  };
+
+  const handleChatSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitChatMessage();
   };
 
   const handleSteerSubmit = async (e: React.FormEvent) => {
@@ -433,18 +439,30 @@ export function RightPane({
               {chatErr}
             </div>
           )}
-          <div className="flex gap-2">
-            <input
-              type="text"
+          {(chatSending || (chatMode === "claudecode" && chatBusy)) && (
+            <div className="flex items-center gap-1.5 font-mono text-[11px] text-teal-700 dark:text-teal-300">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              <span>正在协同思考与调用工具，请稍候...</span>
+            </div>
+          )}
+          <div className="flex gap-2 items-end">
+            <textarea
+              rows={2}
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
-              placeholder={t("wb.right.chatPlaceholder")}
-              className="min-w-0 flex-1 rounded-md border border-input bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  void submitChatMessage();
+                }
+              }}
+              placeholder={`${t("wb.right.chatPlaceholder")} (Shift+Enter 换行)`}
+              className="min-w-0 flex-1 resize-y max-h-36 rounded-md border border-input bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
             />
             <button
               type="submit"
               disabled={chatSending || !chatInput.trim()}
-              className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-2 font-mono text-xs font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-primary px-3 py-2 font-mono text-xs font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50 cursor-pointer"
             >
               {chatSending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
               {t("wb.right.chatSend")}

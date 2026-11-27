@@ -361,10 +361,22 @@ export async function testClaudeCodeConnection(): Promise<TestClaudeCodeResult> 
   });
 }
 
-export async function getClaudeCodeMessages(taskId?: number | string): Promise<CommanderMessage[]> {
+export async function getClaudeCodeThread(
+  taskId?: number | string,
+): Promise<{ messages: CommanderMessage[]; busy: boolean }> {
   const qs = taskId && Number(taskId) > 0 ? `?task_id=${Number(taskId)}` : "";
-  const data = await requestJson<{ messages: CommanderMessage[] | null }>(`/api/claude-code/messages${qs}`);
-  return data.messages ?? [];
+  const data = await requestJson<{ messages: CommanderMessage[] | null; busy?: boolean }>(
+    `/api/claude-code/messages${qs}`,
+  );
+  return {
+    messages: data.messages ?? [],
+    busy: Boolean(data.busy),
+  };
+}
+
+export async function getClaudeCodeMessages(taskId?: number | string): Promise<CommanderMessage[]> {
+  const res = await getClaudeCodeThread(taskId);
+  return res.messages;
 }
 
 export async function sendClaudeCodeChat(

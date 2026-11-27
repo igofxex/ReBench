@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"rebench/db"
 )
@@ -76,8 +77,12 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, message string, emit
 	}
 
 	maxTurns := m.cfg.MaxTurns
-	if maxTurns <= 0 {
-		maxTurns = 10
+	if maxTurns <= 0 || maxTurns > 6 {
+		maxTurns = 6
+	}
+	runTimeout := m.cfg.RunTimeout
+	if runTimeout <= 0 || runTimeout > 60*time.Second {
+		runTimeout = 60 * time.Second
 	}
 
 	mcpTools, mcpCleanup := AcquireMCPTools(ctx, m.cfg.MCP)
@@ -92,7 +97,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, message string, emit
 		System:     sysPrompt,
 		UserPrompt: userPrompt,
 		MaxTurns:   maxTurns,
-		RunTimeout: m.cfg.RunTimeout,
+		RunTimeout: runTimeout,
 		Provider:   m.cfg.Provider,
 		Tools:      allTools,
 		Guard:      m.cfg.Guard,

@@ -75,13 +75,17 @@ func (s *Server) handleClaudeCodeTest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleClaudeCodeMessages(w http.ResponseWriter, r *http.Request) {
-	taskPtr, _ := parseOptionalTaskID(r)
+	taskPtr, tid := parseOptionalTaskID(r)
 	msgs, err := s.db.ListCommanderMessages(r.Context(), taskPtr, 120)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
+	busy := s.engine != nil && s.engine.IsClaudeCodeBusy(tid)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"messages": msgs,
+		"busy":     busy,
+	})
 }
 
 func (s *Server) handleClaudeCodeClear(w http.ResponseWriter, r *http.Request) {

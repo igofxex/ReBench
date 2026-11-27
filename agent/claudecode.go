@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"rebench/db"
 )
@@ -35,7 +36,7 @@ const claudeCodeSystemPrompt = `你是 ReBench 内置的【Claude Code 协同总
 3. **协同编排与派发新任务**：
    - 在当前任务内推进新探索 → add_intent / add_hint / steer_work / kill_work / set_goals / set_constraints / prove_goal；
    - 用户希望独立开辟专项验证、深挖子模块或新建完整逆向任务 → 调用 dispatch_new_task 立即创建并启动独立新任务（返回 task_id 与直达链接）。
-4. **多轮协同风格**：使用清晰严谨的技术 Markdown 回复操作员，明确列出已读取的 Fact/符号证据、实时执行结果与已派发任务 ID。`
+4. **响应时效与多轮协同原则**：你是交互式实时总 Agent，必须在少量轮次（通常 1–6 轮）内快速响应操作员；**切勿在单次对话请求中亲自连续编写/重构整套长耗时项目**——对于耗时编码、批量排查或长期验证任务，应通过 add_intent / steer_work / dispatch_new_task 交给后台 Worker 并立即向操作员回报已安排的计划与实时进展。`
 
 // Chat runs a multi-turn conversational turn with the Claude Code Super-Agent.
 // If taskID > 0, it binds to that task's dual-graph and streams events to that task's timeline;
@@ -123,8 +124,12 @@ func (c *ClaudeCodeAgent) Chat(
 	}
 
 	maxTurns := c.cfg.MaxTurns
-	if maxTurns <= 0 {
-		maxTurns = 16
+	if maxTurns <= 0 || maxTurns > 8 {
+		maxTurns = 8
+	}
+	runTimeout := c.cfg.RunTimeout
+	if runTimeout <= 0 || runTimeout > 90*time.Second {
+		runTimeout = 90 * time.Second
 	}
 
 	res, runErr := RunLoop(ctx, RunOptions{
@@ -136,7 +141,7 @@ func (c *ClaudeCodeAgent) Chat(
 		History:    history,
 		UserPrompt: userPrompt,
 		MaxTurns:   maxTurns,
-		RunTimeout: c.cfg.RunTimeout,
+		RunTimeout: runTimeout,
 		Provider:   c.cfg.Provider,
 		Tools:      allTools,
 		Guard:      c.cfg.Guard,

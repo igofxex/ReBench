@@ -15,8 +15,8 @@ import {
 } from "lucide-react";
 import {
   clearClaudeCodeMessages,
-  getClaudeCodeMessages,
   getClaudeCodeStatus,
+  getClaudeCodeThread,
   getTaskGraph,
   listTasks,
   sendClaudeCodeChat,
@@ -45,6 +45,7 @@ export function CommanderStudio() {
   const [messages, setMessages] = useState<CommanderMessage[]>([]);
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
+  const [serverBusy, setServerBusy] = useState(false);
   const [input, setInput] = useState("");
   const [error, setError] = useState<string | null>(null);
 
@@ -63,11 +64,12 @@ export function CommanderStudio() {
     setLoading(true);
     setError(null);
     try {
-      const [msgs, graph] = await Promise.all([
-        getClaudeCodeMessages(tid),
+      const [thread, graph] = await Promise.all([
+        getClaudeCodeThread(tid),
         tid > 0 ? getTaskGraph(tid).catch(() => null) : Promise.resolve(null),
       ]);
-      setMessages(msgs);
+      setMessages(thread.messages);
+      setServerBusy(thread.busy);
       setBoundGraph(graph);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load Claude Code session");
@@ -83,6 +85,22 @@ export function CommanderStudio() {
   useEffect(() => {
     void loadScopeData(selectedTaskId);
   }, [selectedTaskId, loadScopeData]);
+
+  // Auto-poll whenever an in-flight Claude Code turn is running in background (e.g. navigated from task workbench).
+  useEffect(() => {
+    if (!serverBusy && !sending) return;
+    const timer = window.setInterval(() => {
+      getClaudeCodeThread(selectedTaskId)
+        .then((thread) => {
+          if (thread.messages.length >= messages.length) {
+            setMessages(thread.messages);
+          }
+          setServerBusy(thread.busy);
+        })
+        .catch(() => {});
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [serverBusy, sending, selectedTaskId, messages.length]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -455,19 +473,25 @@ export function CommanderStudio() {
                 {error}
               </div>
             )}
+            {(sending || serverBusy) && (
+              <div className="flex items-center gap-1.5 font-mono text-[11px] text-teal-700 dark:text-teal-300">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                <span>Claude Code 正在后台协同推理与调用工具，回复完成后将自动刷新...</span>
+              </div>
+            )}
             <div className="flex gap-2">
               <textarea
                 rows={2}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     void handleSend(input);
                   }
                 }}
-                placeholder={t("cc.placeholder")}
-                className="min-w-0 flex-1 resize-none rounded-lg border border-input bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
+                placeholder={`${t("cc.placeholder")} (Shift+Enter 换行)`}
+                className="min-w-0 flex-1 resize-y max-h-40 rounded-lg border border-input bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
               />
               <button
                 type="submit"

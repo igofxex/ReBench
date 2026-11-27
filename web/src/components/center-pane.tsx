@@ -119,6 +119,7 @@ export function CenterPane({
   const [listWidth, setListWidth] = useState<number>(228);
   const [autoScroll, setAutoScroll] = useState<boolean>(true);
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>({});
+  const [visibleCount, setVisibleCount] = useState<number>(120);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const atBottomRef = useRef<boolean>(true);
@@ -341,9 +342,12 @@ export function CenterPane({
   // Pair tool_use + tool_result by tool_use_id and group contiguous pty_chunk / compile_log
   const timeline = useMemo<TimelineItem[]>(() => {
     const resultMap = new Map<string, Activity>();
+    const toolUseIds = new Set<string>();
     for (const act of filteredActivities) {
       if (act.kind === "tool_result" && act.tool_use_id) {
         resultMap.set(act.tool_use_id, act);
+      } else if (act.kind === "tool_use" && act.tool_use_id) {
+        toolUseIds.add(act.tool_use_id);
       }
     }
 
@@ -352,11 +356,9 @@ export function CenterPane({
 
     for (const act of filteredActivities) {
       if (act.kind === "tool_result" && act.tool_use_id) {
-        if (consumedResultIds.has(act.id)) continue;
-        const hasMatchingUse = filteredActivities.some(
-          (u) => u.kind === "tool_use" && u.tool_use_id === act.tool_use_id,
-        );
-        if (hasMatchingUse) continue;
+        if (consumedResultIds.has(act.id) || toolUseIds.has(act.tool_use_id)) {
+          continue;
+        }
       }
 
       if (act.kind === "tool_use") {
@@ -411,16 +413,26 @@ export function CenterPane({
     atBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 72;
   }, []);
 
+  const hiddenEarlierCount = Math.max(0, timeline.length - visibleCount);
+  const visibleTimeline = useMemo(
+    () => (hiddenEarlierCount > 0 ? timeline.slice(-visibleCount) : timeline),
+    [timeline, hiddenEarlierCount, visibleCount],
+  );
+
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
     const filterChanged = prevFilterRef.current !== workerFilter;
     prevFilterRef.current = workerFilter;
 
-    if (filterChanged || (!initialSnapDoneRef.current && timeline.length > 0)) {
+    if (filterChanged) {
+      setVisibleCount(120);
+    }
+
+    if (filterChanged || (!initialSnapDoneRef.current && visibleTimeline.length > 0)) {
       el.scrollTop = el.scrollHeight;
       atBottomRef.current = true;
-      if (timeline.length > 0) {
+      if (visibleTimeline.length > 0) {
         initialSnapDoneRef.current = true;
       }
       return;
@@ -429,7 +441,7 @@ export function CenterPane({
     if (autoScroll && atBottomRef.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [timeline.length, workerFilter, autoScroll]);
+  }, [visibleTimeline.length, workerFilter, autoScroll]);
 
   // Resizable inner divider between Session List and Timeline
   const startListResize = useCallback(
@@ -697,7 +709,7 @@ export function CenterPane({
             onScroll={handleScroll}
             className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden p-3 space-y-2.5"
           >
-            {timeline.length === 0 ? (
+            {visibleTimeline.length === 0 ? (
               <div className="flex h-full flex-col items-center justify-center text-center py-12">
                 <Terminal className="mb-2 h-7 w-7 text-teal-500/60" />
                 <p className="font-mono text-xs text-muted-foreground">{t("wb.center.waiting")}</p>
@@ -706,43 +718,108 @@ export function CenterPane({
                 </p>
               </div>
             ) : (
-              timeline.map((item) => {
-                if (item.type === "tool_pair") {
+              <>
+                {hiddenEarlierCount > 0 && (
+                  <div className="flex justify-center pb-1">
+                    <button
+                      type="button"
+                      onClick={() => setVisibleCount((n) => n + 120)}
+                      className="rounded-full border border-border bg-card px-3 py-1 font-mono text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground transition-colors cursor-pointer"
+                    >
+                      还有 {hiddenEarlierCount} 条更早记录 · 点击展开 +120
+                    </button>
+                  </div>
+                )}
+                {visibleTimeline.map((item) => {
+                  if (item.type === "tool_pair") {
+                    return (
+                      <ToolPairCard
+                        key={item.key}
+                        toolUse={item.toolUse}
+                        toolResult={item.toolResult}
+                        collapsed={isCollapsed(item.key, true)}
+                        onToggle={() => toggleCollapsed(item.key, true)}
+                      />
+                    );
+                  }
+
+                  if (item.type === "terminal_group") {
+                    return (
+                      <TerminalGroupCard
+                        key={item.key}
+                        item={item}
+                        collapsed={isCollapsed(item.key, false)}
+                        onToggle={() => toggleCollapsed(item.key, false)}
+                      />
+                    );
+                  }
+
                   return (
-                    <ToolPairCard
+                    <SingleActivityCard
                       key={item.key}
-                      toolUse={item.toolUse}
-                      toolResult={item.toolResult}
+                      activity={item.activity}
                       collapsed={isCollapsed(item.key, true)}
                       onToggle={() => toggleCollapsed(item.key, true)}
                     />
                   );
-                }
-
-                if (item.type === "terminal_group") {
-                  return (
-                    <TerminalGroupCard
-                      key={item.key}
-                      item={item}
-                      collapsed={isCollapsed(item.key, false)}
-                      onToggle={() => toggleCollapsed(item.key, false)}
-                    />
-                  );
-                }
-
-                return (
-                  <SingleActivityCard
-                    key={item.key}
-                    activity={item.activity}
-                    collapsed={isCollapsed(item.key, true)}
-                    onToggle={() => toggleCollapsed(item.key, true)}
-                  />
-                );
-              })
+                })}
+              </>
             )}
           </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+const MAX_INLINE_PREVIEW = 8000;
+
+function BoundedTextBlock({
+  text,
+  formatAsJson = false,
+  className,
+}: {
+  text: string;
+  formatAsJson?: boolean;
+  className: string;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const tooLong = text.length > MAX_INLINE_PREVIEW;
+  const displayRaw = tooLong && !expanded ? text.slice(0, MAX_INLINE_PREVIEW) : text;
+  const rendered = formatAsJson && !tooLong ? formatJson(displayRaw) : displayRaw;
+
+  return (
+    <div>
+      <pre className={className}>{rendered}</pre>
+      {tooLong && (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="mt-1 font-mono text-[10px] text-primary hover:underline cursor-pointer"
+        >
+          {expanded ? "收起超长文本" : `内容较大 (${Math.round(text.length / 1024)} KB)，仅显示前 8KB · 点击查看全部`}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function BoundedMarkdown({ text, compact = true }: { text: string; compact?: boolean }) {
+  const [expanded, setExpanded] = useState(false);
+  const tooLong = text.length > MAX_INLINE_PREVIEW;
+  const slice = tooLong && !expanded ? text.slice(0, MAX_INLINE_PREVIEW) + "\n\n…" : text;
+  return (
+    <div>
+      <Markdown text={slice} compact={compact} />
+      {tooLong && (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="mt-1 font-mono text-[10px] text-primary hover:underline cursor-pointer"
+        >
+          {expanded ? "收起超长正文" : `正文较大 (${Math.round(text.length / 1024)} KB) · 点击展开全部`}
+        </button>
+      )}
     </div>
   );
 }
@@ -760,7 +837,7 @@ function WorkerTag({ worker, nodeId }: { worker: string; nodeId?: number | null 
   );
 }
 
-function ToolPairCard({
+const ToolPairCard = React.memo(function ToolPairCard({
   toolUse,
   toolResult,
   collapsed,
@@ -827,42 +904,41 @@ function ToolPairCard({
         </div>
       </button>
 
-      <div className="rb-accordion" data-open={!collapsed}>
-        <div className="rb-accordion-inner">
-          <div className="border-t border-border bg-muted/25 p-3 space-y-2 min-w-0 overflow-hidden">
+      {!collapsed && (
+        <div className="border-t border-border bg-muted/25 p-3 space-y-2 min-w-0 overflow-hidden">
+          <div className="min-w-0">
+            <div className="mb-1 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+              {t("wb.center.toolInput")} {toolUse.tool_use_id ? `(${toolUse.tool_use_id})` : ""}
+            </div>
+            <BoundedTextBlock
+              text={toolUse.detail || toolUse.summary || "{}"}
+              formatAsJson={Boolean(toolUse.detail)}
+              className="max-h-48 overflow-auto rounded-md border border-border bg-background p-2 font-mono text-[11px] text-foreground whitespace-pre-wrap [overflow-wrap:anywhere]"
+            />
+          </div>
+
+          {toolResult && (
             <div className="min-w-0">
               <div className="mb-1 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-                {t("wb.center.toolInput")} {toolUse.tool_use_id ? `(${toolUse.tool_use_id})` : ""}
+                {t("wb.center.toolResult")} {toolResult.is_error ? "(ERROR)" : ""}
               </div>
-              <pre className="max-h-48 overflow-auto rounded-md border border-border bg-background p-2 font-mono text-[11px] text-foreground whitespace-pre-wrap [overflow-wrap:anywhere]">
-                {toolUse.detail ? formatJson(toolUse.detail) : toolUse.summary || "{}"}
-              </pre>
+              <BoundedTextBlock
+                text={toolResult.detail || toolResult.summary || t("wb.center.emptyOutput")}
+                className={`max-h-64 overflow-auto rounded-md border p-2 font-mono text-[11px] whitespace-pre-wrap [overflow-wrap:anywhere] ${
+                  toolResult.is_error
+                    ? "border-rose-500/35 bg-rose-50 text-rose-800 dark:bg-rose-500/10 dark:text-rose-200"
+                    : "border-border bg-background text-foreground"
+                }`}
+              />
             </div>
-
-            {toolResult && (
-              <div className="min-w-0">
-                <div className="mb-1 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-                  {t("wb.center.toolResult")} {toolResult.is_error ? "(ERROR)" : ""}
-                </div>
-                <pre
-                  className={`max-h-64 overflow-auto rounded-md border p-2 font-mono text-[11px] whitespace-pre-wrap [overflow-wrap:anywhere] ${
-                    toolResult.is_error
-                      ? "border-rose-500/35 bg-rose-50 text-rose-800 dark:bg-rose-500/10 dark:text-rose-200"
-                      : "border-border bg-background text-foreground"
-                  }`}
-                >
-                  {toolResult.detail || toolResult.summary || t("wb.center.emptyOutput")}
-                </pre>
-              </div>
-            )}
-          </div>
+          )}
         </div>
-      </div>
+      )}
     </div>
   );
-}
+});
 
-function TerminalGroupCard({
+const TerminalGroupCard = React.memo(function TerminalGroupCard({
   item,
   collapsed,
   onToggle,
@@ -917,18 +993,19 @@ function TerminalGroupCard({
         </div>
       </button>
 
-      <div className="rb-accordion" data-open={!collapsed}>
-        <div className="rb-accordion-inner">
-          <pre className="max-h-72 overflow-auto border-t border-border bg-slate-900 p-3 font-mono text-[11px] leading-relaxed text-teal-200 whitespace-pre-wrap [overflow-wrap:anywhere]">
-            {combinedText || t("wb.center.noTermOutput")}
-          </pre>
+      {!collapsed && (
+        <div className="border-t border-border bg-slate-900 p-3">
+          <BoundedTextBlock
+            text={combinedText || t("wb.center.noTermOutput")}
+            className="max-h-72 overflow-auto font-mono text-[11px] leading-relaxed text-teal-200 whitespace-pre-wrap [overflow-wrap:anywhere]"
+          />
         </div>
-      </div>
+      )}
     </div>
   );
-}
+});
 
-function SingleActivityCard({
+const SingleActivityCard = React.memo(function SingleActivityCard({
   activity,
   collapsed,
   onToggle,
@@ -975,13 +1052,14 @@ function SingleActivityCard({
           </div>
           <span className="font-mono text-[11px] text-muted-foreground shrink-0">{formatTime(activity.created_at)}</span>
         </button>
-        <div className="rb-accordion" data-open={!collapsed}>
-          <div className="rb-accordion-inner">
-            <div className="border-t border-border bg-muted/25 px-3 py-2 font-mono text-xs text-muted-foreground whitespace-pre-wrap [overflow-wrap:anywhere] leading-relaxed">
-              {activity.detail || activity.summary}
-            </div>
+        {!collapsed && (
+          <div className="border-t border-border bg-muted/25 px-3 py-2">
+            <BoundedTextBlock
+              text={activity.detail || activity.summary}
+              className="font-mono text-xs text-muted-foreground whitespace-pre-wrap [overflow-wrap:anywhere] leading-relaxed"
+            />
           </div>
-        </div>
+        )}
       </div>
     );
   }
@@ -1061,7 +1139,7 @@ function SingleActivityCard({
         </div>
         {activity.detail && activity.detail !== activity.summary && (
           <div className="mt-1.5 border-t border-black/5 dark:border-white/10 pt-1.5">
-            <Markdown text={activity.detail} compact />
+            <BoundedMarkdown text={activity.detail} compact />
           </div>
         )}
       </div>
@@ -1078,7 +1156,7 @@ function SingleActivityCard({
         </div>
         <span className="font-mono text-[11px] text-muted-foreground shrink-0">{formatTime(activity.created_at)}</span>
       </div>
-      <Markdown text={activity.detail || activity.summary} compact />
+      <BoundedMarkdown text={activity.detail || activity.summary} compact />
     </div>
   );
-}
+});

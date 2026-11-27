@@ -13,7 +13,7 @@ if errorlevel 1 (
 popd
 
 echo [2/3] Syncing web\out -^> webui\dist for single-binary embed ...
-powershell.exe -NoProfile -Command "Remove-Item -LiteralPath 'webui\dist' -Recurse -Force -ErrorAction SilentlyContinue; Copy-Item -LiteralPath 'web\out' -Destination 'webui\dist' -Recurse -Force"
+powershell.exe -NoProfile -Command "Remove-Item -LiteralPath 'webui\dist' -Recurse -Force -ErrorAction SilentlyContinue; Copy-Item -LiteralPath 'web\out' -Destination 'webui\dist' -Recurse -Force; New-Item -ItemType File -Force -Path 'webui\dist\.gitkeep' | Out-Null"
 if errorlevel 1 exit /b 1
 
 echo [3/3] Compiling rebench.exe (embedded UI) ...

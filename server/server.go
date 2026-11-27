@@ -652,10 +652,35 @@ func (s *Server) handleActivityHistory(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	for i := range items {
+		items[i] = trimActivityForUI(items[i])
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"items":  items,
 		"cursor": cursor,
 	})
+}
+
+const maxUIActivityDetailBytes = 16 * 1024
+
+func trimActivityForUI(a db.Activity) db.Activity {
+	if len(a.Detail) > maxUIActivityDetailBytes {
+		origLen := len(a.Detail)
+		cut := maxUIActivityDetailBytes
+		// Avoid splitting a multi-byte UTF-8 rune
+		for cut > 0 && (a.Detail[cut]&0xC0) == 0x80 {
+			cut--
+		}
+		a.Detail = a.Detail[:cut] + fmt.Sprintf("\n... [detail truncated for UI performance: %d -> %d bytes]", origLen, cut)
+	}
+	if len(a.Summary) > 600 {
+		cut := 600
+		for cut > 0 && (a.Summary[cut]&0xC0) == 0x80 {
+			cut--
+		}
+		a.Summary = a.Summary[:cut] + "..."
+	}
+	return a
 }
 
 func (s *Server) handleActivityStream(w http.ResponseWriter, r *http.Request) {
@@ -708,6 +733,7 @@ func (s *Server) handleActivityStream(w http.ResponseWriter, r *http.Request) {
 	defer unsub()
 
 	sendSSE := func(a db.Activity) {
+		a = trimActivityForUI(a)
 		b, err := json.Marshal(a)
 		if err != nil {
 			return

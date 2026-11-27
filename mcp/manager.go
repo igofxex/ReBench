@@ -144,7 +144,7 @@ func (m *Manager) AcquireTools(ctx context.Context) ([]BoundTool, func()) {
 		wg.Add(1)
 		go func(idx int, s db.MCPServer) {
 			defer wg.Done()
-			dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
 			cl, dErr := Dial(dialCtx, s)
 			if dErr != nil {

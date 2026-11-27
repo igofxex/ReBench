@@ -16,7 +16,7 @@ import {
   controlTask,
   decideInterceptPending,
   getActivityHistory,
-  getClaudeCodeMessages,
+  getClaudeCodeThread,
   getSettings,
   getTask,
   getTaskArtifacts,
@@ -68,6 +68,7 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
   const [auditItems, setAuditItems] = useState<InterceptAudit[]>([]);
   const [chatAgentMode, setChatAgentMode] = useState<"claudecode" | "mainagent">("claudecode");
   const [claudeTurns, setClaudeTurns] = useState<ChatTurn[]>([]);
+  const [claudeBusy, setClaudeBusy] = useState<boolean>(false);
   const [mainTurns, setMainTurns] = useState<ChatTurn[]>([]);
 
   const [activities, setActivities] = useState<Activity[]>([]);
@@ -243,10 +244,11 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
         );
       })
       .catch(() => {});
-    getClaudeCodeMessages(taskId)
-      .then((items) => {
+    getClaudeCodeThread(taskId)
+      .then((res) => {
+        setClaudeBusy(res.busy);
         setClaudeTurns(
-          items.map((m) => ({
+          res.messages.map((m) => ({
             id: `cc-${m.id}`,
             role: m.role === "assistant" ? "assistant" : "user",
             content: m.content,
@@ -256,6 +258,26 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
       })
       .catch(() => {});
   }, [taskId, refreshAllData]);
+
+  useEffect(() => {
+    if (!claudeBusy) return;
+    const timer = window.setInterval(() => {
+      getClaudeCodeThread(taskId)
+        .then((res) => {
+          setClaudeBusy(res.busy);
+          setClaudeTurns(
+            res.messages.map((m) => ({
+              id: `cc-${m.id}`,
+              role: m.role === "assistant" ? "assistant" : "user",
+              content: m.content,
+              timestamp: m.created_at,
+            })),
+          );
+        })
+        .catch(() => {});
+    }, 1800);
+    return () => window.clearInterval(timer);
+  }, [claudeBusy, taskId]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -271,6 +293,9 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
     let reconnectTimer: number | null = null;
     let debounceRefreshTimer: number | null = null;
 
+    let pendingSSE: Activity[] = [];
+    let flushTimer: number | null = null;
+
     activityMapRef.current = new Map<number, Activity>();
     lastCursorRef.current = 0;
     setActivities([]);
@@ -284,7 +309,7 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
         if (!cancelled) {
           void refreshAllData();
         }
-      }, 450);
+      }, 1200);
     };
 
     const mergeActivities = (incoming: Activity[]) => {
@@ -301,9 +326,31 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
         }
       }
       if (changed && !cancelled) {
+        // Cap in-memory timeline window to the latest 600 events so huge runs never stall the browser.
+        if (activityMapRef.current.size > 600) {
+          const allSorted = Array.from(activityMapRef.current.values()).sort((a, b) => a.id - b.id);
+          const trimmed = allSorted.slice(-500);
+          const nextMap = new Map<number, Activity>();
+          for (const item of trimmed) {
+            nextMap.set(item.id, item);
+          }
+          activityMapRef.current = nextMap;
+        }
         setLastCursor(lastCursorRef.current);
         setActivities(Array.from(activityMapRef.current.values()));
       }
+    };
+
+    const queueSSEActivity = (act: Activity) => {
+      pendingSSE.push(act);
+      if (flushTimer !== null) return;
+      flushTimer = window.setTimeout(() => {
+        flushTimer = null;
+        if (cancelled || pendingSSE.length === 0) return;
+        const batch = pendingSSE;
+        pendingSSE = [];
+        mergeActivities(batch);
+      }, 100);
     };
 
     const connectStream = (since: number) => {
@@ -326,7 +373,7 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
         try {
           const parsed = JSON.parse(evt.data) as Activity;
           if (!parsed || typeof parsed.id !== "number") return;
-          mergeActivities([parsed]);
+          queueSSEActivity(parsed);
 
           if (parsed.kind === "intercept_request") {
             void refreshInterceptOnly();
@@ -384,6 +431,7 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
       if (eventSource) eventSource.close();
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (debounceRefreshTimer !== null) window.clearTimeout(debounceRefreshTimer);
+      if (flushTimer !== null) window.clearTimeout(flushTimer);
     };
   }, [taskId, refreshAllData, refreshInterceptOnly]);
 
@@ -725,6 +773,7 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
               chatTurns={chatAgentMode === "claudecode" ? claudeTurns : mainTurns}
               chatMode={chatAgentMode}
               onChangeChatMode={setChatAgentMode}
+              chatBusy={claudeBusy}
               isMaximized={focusedPane === "right"}
               onToggleMaximize={() => toggleFocus("right")}
             />

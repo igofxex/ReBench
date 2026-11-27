@@ -1698,9 +1698,12 @@ func (tc *ToolContext) searchAllWorkerTracesTool() RegisteredTool {
 			if err != nil {
 				return "", err
 			}
+			compact, truncated := compactTraceActivities(acts, 400, 16*1024)
 			return mustJSON(map[string]any{
-				"count":      len(acts),
-				"activities": acts,
+				"count":      len(compact),
+				"total":      len(acts),
+				"truncated":  truncated,
+				"activities": compact,
 			}), nil
 		},
 	}
@@ -1735,10 +1738,13 @@ func (tc *ToolContext) getWorkerTraceTool() RegisteredTool {
 			if err != nil {
 				return "", err
 			}
+			compact, truncated := compactTraceActivities(acts, 500, 16*1024)
 			return mustJSON(map[string]any{
 				"intent_id":  req.IntentID,
-				"count":      len(acts),
-				"activities": acts,
+				"count":      len(compact),
+				"total":      len(acts),
+				"truncated":  truncated,
+				"activities": compact,
 			}), nil
 		},
 	}
@@ -2257,15 +2263,41 @@ func (tc *ToolContext) getWorkerOutputTool() RegisteredTool {
 					}
 				}
 			}
+			recent := acts
+			if len(recent) > 25 {
+				recent = recent[len(recent)-25:]
+			}
+			compact, _ := compactTraceActivities(recent, 300, 10*1024)
 			return mustJSON(map[string]any{
 				"intent_id":      req.IntentID,
 				"activity_count": len(acts),
-				"result":         latestResult,
-				"latest_text":    latestText,
-				"recent":         acts,
+				"result":         truncateText(latestResult, 4096),
+				"latest_text":    truncateText(latestText, 4096),
+				"recent":         compact,
 			}), nil
 		},
 	}
+}
+
+func compactTraceActivities(acts []db.Activity, maxPerDetail int, maxTotalBytes int) ([]db.Activity, bool) {
+	if len(acts) == 0 {
+		return acts, false
+	}
+	out := make([]db.Activity, 0, len(acts))
+	used := 0
+	truncated := false
+	for _, a := range acts {
+		a.Summary = truncateText(a.Summary, 240)
+		a.Detail = truncateText(a.Detail, maxPerDetail)
+		est := len(a.Summary) + len(a.Detail) + len(a.Tool) + 96
+		if maxTotalBytes > 0 && used+est > maxTotalBytes && len(out) > 0 {
+			truncated = true
+			break
+		}
+		out = append(out, a)
+		used += est
+	}
+	return out, truncated
 }
 
 func (tc *ToolContext) listTasksTool() RegisteredTool {

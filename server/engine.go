@@ -119,6 +119,30 @@ type Engine struct {
 
 	steerMu  sync.Mutex
 	steerBox map[int64][]string
+
+	ccBusyMu sync.Mutex
+	ccBusy   map[int64]int
+}
+
+func (e *Engine) addCCBusy(taskID int64, delta int) {
+	e.ccBusyMu.Lock()
+	if e.ccBusy == nil {
+		e.ccBusy = make(map[int64]int)
+	}
+	next := e.ccBusy[taskID] + delta
+	if next <= 0 {
+		delete(e.ccBusy, taskID)
+	} else {
+		e.ccBusy[taskID] = next
+	}
+	e.ccBusyMu.Unlock()
+}
+
+// IsClaudeCodeBusy reports whether a Claude Code chat turn is currently running for taskID (0 = global).
+func (e *Engine) IsClaudeCodeBusy(taskID int64) bool {
+	e.ccBusyMu.Lock()
+	defer e.ccBusyMu.Unlock()
+	return e.ccBusy[taskID] > 0
 }
 
 // NewEngine constructs an Engine wired with the given database, broadcaster,
@@ -410,7 +434,11 @@ func (e *Engine) Chat(ctx context.Context, taskID int64, message string) (string
 	if err != nil {
 		return "", err
 	}
-	e.EmitActivity(ctx, db.Activity{
+	// Detach from fragile HTTP request context so tab navigation does not cancel in-flight reasoning.
+	chatCtx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+	defer cancel()
+
+	e.EmitActivity(chatCtx, db.Activity{
 		TaskID:   taskID,
 		Worker:   "mainagent",
 		Kind:     "user_chat",
@@ -422,11 +450,21 @@ func (e *Engine) Chat(ctx context.Context, taskID int64, message string) (string
 	ma := agent.NewMainAgent(cfg, e.callbacksForTask(taskID))
 	emit := func(a db.Activity) {
 		a.TaskID = taskID
-		e.EmitActivity(ctx, a)
+		e.EmitActivity(chatCtx, a)
 	}
-	reply, err := ma.Chat(ctx, taskID, message, emit)
+	reply, err := ma.Chat(chatCtx, taskID, message, emit)
 	if err != nil {
-		return "", err
+		if strings.TrimSpace(reply) == "" {
+			e.EmitActivity(context.Background(), db.Activity{
+				TaskID:  taskID,
+				Worker:  "mainagent",
+				Kind:    "result",
+				IsError: true,
+				Summary: "MainAgent 响应失败: " + err.Error(),
+				Detail:  "MainAgent 响应失败: " + err.Error(),
+			})
+		}
+		return reply, err
 	}
 	e.NotifyPlanner(taskID)
 	return reply, nil
@@ -470,8 +508,13 @@ func (e *Engine) ChatClaudeCode(ctx context.Context, taskID int64, message strin
 	if _, err := e.DB.AppendCommanderMessage(ctx, taskPtr, "user", "claudecode", message, nil); err != nil {
 		return "", err
 	}
+
+	// Detach from HTTP request cancellation so page switching or transient network drops never kill an active reply.
+	chatCtx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
+	defer cancel()
+
 	if taskID > 0 {
-		e.EmitActivity(ctx, db.Activity{
+		e.EmitActivity(chatCtx, db.Activity{
 			TaskID:   taskID,
 			Worker:   "claudecode",
 			Kind:     "user_chat",
@@ -480,6 +523,9 @@ func (e *Engine) ChatClaudeCode(ctx context.Context, taskID int64, message strin
 			Metadata: []byte(`{"role":"user","agent":"claudecode"}`),
 		})
 	}
+
+	e.addCCBusy(taskID, 1)
+	defer e.addCCBusy(taskID, -1)
 
 	cfg := e.configForTask(task)
 	cfg.Provider = agent.NewClaudeCodeProvider(e.DB, e.Cfg.Provider)
@@ -492,20 +538,32 @@ func (e *Engine) ChatClaudeCode(ctx context.Context, taskID int64, message strin
 		if a.Worker == "" {
 			a.Worker = "claudecode"
 		}
-		e.EmitActivity(ctx, a)
+		e.EmitActivity(chatCtx, a)
 	}
 
-	reply, runErr := cc.Chat(ctx, taskID, history, message, emit)
+	reply, runErr := cc.Chat(chatCtx, taskID, history, message, emit)
+	finalReply := strings.TrimSpace(reply)
 	if runErr != nil {
-		return "", runErr
+		if finalReply != "" {
+			finalReply += "\n\n> ⚠️ 执行提前结束：" + runErr.Error()
+		} else {
+			finalReply = "⚠️ Claude Code 执行失败：" + runErr.Error()
+		}
+		if _, pErr := e.DB.AppendCommanderMessage(context.Background(), taskPtr, "assistant", "claudecode", finalReply, nil); pErr != nil {
+			log.Printf("[claudecode] failed to persist error notice (task=%d): %v", taskID, pErr)
+		}
+		return finalReply, runErr
 	}
-	if _, err := e.DB.AppendCommanderMessage(ctx, taskPtr, "assistant", "claudecode", reply, nil); err != nil {
+	if finalReply == "" {
+		finalReply = "（已完成指令处理，请查看上方工具执行轨迹或工作台状态更新。）"
+	}
+	if _, err := e.DB.AppendCommanderMessage(context.Background(), taskPtr, "assistant", "claudecode", finalReply, nil); err != nil {
 		log.Printf("[claudecode] failed to persist assistant reply (task=%d): %v", taskID, err)
 	}
 	if taskID > 0 {
 		e.NotifyPlanner(taskID)
 	}
-	return reply, nil
+	return finalReply, nil
 }
 
 // CreateDispatchedTask creates and optionally starts a standalone ReBench task on behalf of an agent.
