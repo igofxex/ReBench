@@ -459,6 +459,23 @@ const zhDict = {
   "cc.quickDebug": "针对当前关键可疑函数规划并执行动态调试 / IDA MCP 验证",
   "cc.quickDispatch": "基于已有发现，通过 dispatch_new_task 派发一个独立专项验证任务",
   "cc.quickAudit": "检查当前 Worker 轨迹是否有卡住或遗漏的边角条件",
+
+  // Database Migration
+  "dbmig.title": "数据库兼容与旧库迁移",
+  "dbmig.desc": "当前版本已兼容上一版本数据库并自动升级表结构；如需将上一版本独立的旧 PostgreSQL 数据库迁移到当前新库（或处理主键/规则冲突），可在此检测并一键迁移。",
+  "dbmig.currentDb": "当前连接新库",
+  "dbmig.sourceDsn": "上一版本旧数据库 DSN",
+  "dbmig.mode": "迁移模式",
+  "dbmig.modeReplace": "覆盖克隆 (replace · 保留原 ID)",
+  "dbmig.modeReplaceDesc": "清空当前目标库并完整迁移旧库数据，保留原 Task / Symbol ID，适合迁移至全新数据库。",
+  "dbmig.modeMerge": "无冲突合并 (merge · 自动重映射 ID)",
+  "dbmig.modeMergeDesc": "保留当前新库已有任务与配置，为旧库任务与图谱自动分配新 ID 并合并导入，跳过同名配置冲突。",
+  "dbmig.inspect": "检测旧库",
+  "dbmig.inspecting": "检测中...",
+  "dbmig.migrate": "开始迁移",
+  "dbmig.migrating": "迁移中...",
+  "dbmig.confirmReplace": "覆盖克隆模式将清空当前新库中的已有 ReBench 数据后写入旧库数据，确认继续吗？",
+  "dbmig.done": "数据库迁移完成",
 } as const;
 
 export type TranslationKey = keyof typeof zhDict;
@@ -915,6 +932,23 @@ const enDict: Record<TranslationKey, string> = {
   "cc.quickDebug": "Run live dynamic debugging (GDB PTY / IDA MCP) on key candidate routines",
   "cc.quickDispatch": "Dispatch a standalone verification task via dispatch_new_task",
   "cc.quickAudit": "Audit Worker traces for bottlenecks or unverified edge cases",
+
+  // Database Migration
+  "dbmig.title": "Database Compatibility & Legacy Migration",
+  "dbmig.desc": "Startup automatically upgrades previous-version schemas in-place. Use this tool to inspect or migrate data from a separate legacy PostgreSQL database into this new database cleanly.",
+  "dbmig.currentDb": "Active Target DB",
+  "dbmig.sourceDsn": "Legacy Source PostgreSQL DSN",
+  "dbmig.mode": "Migration Mode",
+  "dbmig.modeReplace": "Replace & Preserve IDs",
+  "dbmig.modeReplaceDesc": "Truncates target tables first and clones all legacy rows with original IDs (best for a fresh target DB).",
+  "dbmig.modeMerge": "Conflict-Safe Merge (Remap IDs)",
+  "dbmig.modeMergeDesc": "Preserves existing target rows, remaps task/node/symbol IDs for imported records, and skips duplicate profile/rule names.",
+  "dbmig.inspect": "Inspect Source DB",
+  "dbmig.inspecting": "Inspecting...",
+  "dbmig.migrate": "Run Migration",
+  "dbmig.migrating": "Migrating...",
+  "dbmig.confirmReplace": "Replace mode will clear existing ReBench tables in the active target DB before cloning the source database. Continue?",
+  "dbmig.done": "Migration complete",
 };
 
 interface I18nContextValue {

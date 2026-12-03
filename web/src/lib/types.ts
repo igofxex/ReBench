@@ -468,3 +468,26 @@ export interface RepairDepResult {
   output: string;
   error?: string;
 }
+
+export interface DBInspectReport {
+  database_name: string;
+  server_addr?: string;
+  server_port?: number;
+  version_hint: "legacy" | "current" | "empty" | string;
+  tables: Record<string, number>;
+  total_rows: number;
+  has_legacy_rules: boolean;
+  conflicts?: string[];
+}
+
+export interface DBMigrateReport {
+  mode: "replace" | "merge" | string;
+  dry_run: boolean;
+  source: DBInspectReport;
+  target_before: DBInspectReport;
+  copied: Record<string, number>;
+  skipped_conflicts?: Record<string, number>;
+  backfilled_tokens: number;
+  normalized_rules: number;
+  duration_ms: number;
+}

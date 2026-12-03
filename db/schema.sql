@@ -19,12 +19,14 @@ CREATE TABLE IF NOT EXISTS tasks (
                       CHECK (status IN ('queued','running','paused','done','failed','timeout')),
     work_dir        TEXT NOT NULL DEFAULT '',
     max_workers     INT  NOT NULL DEFAULT 3,
-    max_turns       INT  NOT NULL DEFAULT 24,
-    run_timeout_sec INT  NOT NULL DEFAULT 180,
+    max_turns       INT  NOT NULL DEFAULT 200,
+    run_timeout_sec INT  NOT NULL DEFAULT 900,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     completed_at    TIMESTAMPTZ
 );
+ALTER TABLE tasks ALTER COLUMN max_turns SET DEFAULT 200;
+ALTER TABLE tasks ALTER COLUMN run_timeout_sec SET DEFAULT 900;
 DROP TRIGGER IF EXISTS trg_tasks_upd ON tasks;
 CREATE TRIGGER trg_tasks_upd BEFORE UPDATE ON tasks
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();

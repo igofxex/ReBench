@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -27,7 +28,10 @@ import (
 	"rebench/webui"
 )
 
-const defaultPGDSN = "postgres://rebench:rebench_pass@127.0.0.1:5435/rebench?sslmode=disable"
+const (
+	Version      = "v0.2.0"
+	defaultPGDSN = "postgres://rebench:rebench_pass@127.0.0.1:5435/rebench?sslmode=disable"
+)
 
 func main() {
 	// Align CWD to executable directory when double-clicked with no args.
@@ -41,6 +45,19 @@ func main() {
 	}
 	loadDotEnv(".env")
 	loadConfigJSON("config.json")
+
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "version", "-version", "--version":
+			fmt.Printf("rebench %s\n", Version)
+			return
+		case "migrate":
+			if err := runMigrateCommand(os.Args[2:]); err != nil {
+				log.Fatalf("[rebench migrate] %v", err)
+			}
+			return
+		}
+	}
 
 	addrDefault := envOr("REBENCH_ADDR", ":8787")
 	dsnDefault := envOr("REBENCH_PG_DSN", defaultPGDSN)
@@ -103,8 +120,8 @@ func main() {
 
 	envReport := sandbox.InspectEnvCached(initCtx)
 	effectiveDocker := useDocker && envReport.DockerAvailable
-	log.Printf("[rebench] os=%s arch=%s docker_available=%v use_docker=%v",
-		envReport.OS, envReport.Arch, envReport.DockerAvailable, effectiveDocker)
+	log.Printf("[rebench] version=%s os=%s arch=%s docker_available=%v use_docker=%v",
+		Version, envReport.OS, envReport.Arch, envReport.DockerAvailable, effectiveDocker)
 
 	broadcaster := server.NewBroadcaster()
 	ptyMgr := sandbox.NewPTYManager()
@@ -333,4 +350,82 @@ func openUIWhenReady(addr string) {
 	if runtime.GOOS == "windows" {
 		_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
 	}
+}
+
+func runMigrateCommand(args []string) error {
+	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
+	var (
+		fromDSN string
+		toDSN   string
+		mode    string
+		dryRun  bool
+		timeout time.Duration
+		asJSON  bool
+	)
+	fs.StringVar(&fromDSN, "from", "", "Source (previous-version) PostgreSQL DSN")
+	fs.StringVar(&toDSN, "to", envOr("REBENCH_PG_DSN", defaultPGDSN), "Target (new-version) PostgreSQL DSN")
+	fs.StringVar(&mode, "mode", string(db.MigrateModeReplace), "Migration mode: replace (clean clone keeping IDs) or merge (keep target rows and remap IDs)")
+	fs.BoolVar(&dryRun, "dry-run", false, "Inspect source/target databases without modifying data")
+	fs.DurationVar(&timeout, "timeout", 2*time.Minute, "Migration timeout")
+	fs.BoolVar(&asJSON, "json", false, "Print full migration report as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(fromDSN) == "" {
+		return fmt.Errorf("-from PostgreSQL DSN is required (example: rebench migrate -from \"postgres://rebench:rebench_pass@127.0.0.1:5436/rebench?sslmode=disable\" -to %q)", toDSN)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	targetDB, err := db.Open(ctx, toDSN)
+	if err != nil {
+		return fmt.Errorf("open target database: %w", err)
+	}
+	defer targetDB.Close()
+
+	report, err := targetDB.MigrateFromDSN(ctx, fromDSN, db.MigrateOptions{
+		Mode:   db.MigrateMode(strings.ToLower(strings.TrimSpace(mode))),
+		DryRun: dryRun,
+	})
+	if err != nil {
+		return err
+	}
+	if !dryRun {
+		if err := targetDB.BackfillTokenUsageFromActivity(ctx); err != nil {
+			log.Printf("[rebench migrate] backfill token usage: %v", err)
+		}
+	}
+
+	if asJSON {
+		b, _ := json.MarshalIndent(report, "", "  ")
+		fmt.Println(string(b))
+		return nil
+	}
+
+	fmt.Printf("ReBench Database Migration (%s, dry_run=%v)\n", report.Mode, report.DryRun)
+	fmt.Printf("  Source DB: %s (%s:%d, version=%s, total_rows=%d)\n",
+		report.Source.DatabaseName, report.Source.ServerAddr, report.Source.ServerPort, report.Source.VersionHint, report.Source.TotalRows)
+	fmt.Printf("  Target DB: %s (%s:%d, existing_rows=%d)\n",
+		report.TargetBefore.DatabaseName, report.TargetBefore.ServerAddr, report.TargetBefore.ServerPort, report.TargetBefore.TotalRows)
+	if len(report.Source.Conflicts) > 0 {
+		fmt.Printf("  Resolved Compatibility Items: %s\n", strings.Join(report.Source.Conflicts, "; "))
+	}
+	if !report.DryRun {
+		fmt.Printf("  Backfilled token_usage rows: %d\n", report.BackfilledTokens)
+		fmt.Println("  Copied row counts:")
+		for tbl, cnt := range report.Copied {
+			if cnt > 0 {
+				fmt.Printf("    - %-20s %d\n", tbl, cnt)
+			}
+		}
+		if len(report.SkippedConflicts) > 0 {
+			fmt.Println("  Skipped duplicate names (merge mode):")
+			for tbl, cnt := range report.SkippedConflicts {
+				fmt.Printf("    - %-20s %d\n", tbl, cnt)
+			}
+		}
+	}
+	fmt.Printf("Done in %dms.\n", report.DurationMs)
+	return nil
 }

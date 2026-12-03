@@ -48,7 +48,23 @@ start.bat
 
 Then open `http://127.0.0.1:8787`.
 
-### 4. Run Verification Suite
+### 4. Upgrade & Legacy Database Migration
+
+`rebench` automatically upgrades previous-version PostgreSQL schemas in-place on startup (`token_usage` telemetry table, nullable `intercept_pending.task_id`, normalized built-in Guard rules, and legacy token backfill from `activity`).
+
+If you are deploying to a fresh PostgreSQL database and need to migrate data from a previous-version database (or merge databases cleanly with automatic ID remapping):
+
+```bash
+# Clean clone (preserves original task/symbol/artifact IDs)
+rebench migrate -from "postgres://rebench:rebench_pass@127.0.0.1:5436/rebench?sslmode=disable" -to "postgres://rebench:rebench_pass@127.0.0.1:5435/rebench?sslmode=disable" -mode replace
+
+# Conflict-safe merge (keeps target rows and remaps imported IDs)
+rebench migrate -from "postgres://..." -to "postgres://..." -mode merge
+```
+
+You can also run legacy inspection and migration interactively from the Web UI under **System → Settings → Database Compatibility & Legacy Migration**.
+
+### 5. Run Verification Suite
 
 ```bash
 ./scripts/verify_all.sh

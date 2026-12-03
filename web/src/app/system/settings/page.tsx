@@ -1,10 +1,17 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Loader2, RefreshCw, Save, Settings2, Sparkles, XCircle } from "lucide-react";
-import { getSettings, testClaudeCodeConnection, updateSettings } from "@/lib/api";
+import { ArrowRightLeft, CheckCircle2, Database, Loader2, RefreshCw, Save, Settings2, Sparkles, XCircle } from "lucide-react";
+import {
+  getSettings,
+  getSystemDBStatus,
+  inspectLegacyDB,
+  migrateLegacyDB,
+  testClaudeCodeConnection,
+  updateSettings,
+} from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
-import type { AppSettings, TestClaudeCodeResult } from "@/lib/types";
+import type { AppSettings, DBInspectReport, DBMigrateReport, TestClaudeCodeResult } from "@/lib/types";
 
 export default function SystemSettingsPage() {
   const { setLang, t } = useI18n();
@@ -27,11 +34,29 @@ export default function SystemSettingsPage() {
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
 
+  const [dbStatus, setDbStatus] = useState<DBInspectReport | null>(null);
+  const [sourceDSN, setSourceDSN] = useState("");
+  const [migMode, setMigMode] = useState<"replace" | "merge">("replace");
+  const [inspectingDB, setInspectingDB] = useState(false);
+  const [migratingDB, setMigratingDB] = useState(false);
+  const [sourceInspect, setSourceInspect] = useState<DBInspectReport | null>(null);
+  const [migrateResult, setMigrateResult] = useState<DBMigrateReport | null>(null);
+  const [migrateError, setMigrateError] = useState<string | null>(null);
+
   const loadSettings = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await getSettings();
+      const [data, status] = await Promise.all([
+        getSettings(),
+        getSystemDBStatus().catch(() => null),
+      ]);
       setForm(data);
+      if (status) {
+        setDbStatus(status);
+        if ((status.tables?.tasks ?? 0) > 0) {
+          setMigMode("merge");
+        }
+      }
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load settings");
@@ -321,6 +346,165 @@ export default function SystemSettingsPage() {
             </button>
           </div>
         </form>
+      )}
+
+      {!loading && (
+        <section className="max-w-2xl rounded-xl border border-border bg-card p-6 text-card-foreground shadow-xs space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
+            <div className="flex items-center gap-2">
+              <Database className="h-4 w-4 text-primary" />
+              <span className="text-sm font-semibold">{t("dbmig.title")}</span>
+            </div>
+            {dbStatus && (
+              <span className="rounded bg-muted px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+                {t("dbmig.currentDb")}: {dbStatus.database_name} ({dbStatus.total_rows} rows · {dbStatus.version_hint})
+              </span>
+            )}
+          </div>
+
+          <p className="text-xs text-muted-foreground leading-relaxed">{t("dbmig.desc")}</p>
+
+          <div>
+            <label className="mb-1 block text-xs font-medium">{t("dbmig.sourceDsn")}</label>
+            <input
+              type="text"
+              value={sourceDSN}
+              onChange={(e) => setSourceDSN(e.target.value)}
+              placeholder="postgres://rebench:rebench_pass@127.0.0.1:5436/rebench?sslmode=disable"
+              className="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs focus:border-ring focus:outline-none"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium">{t("dbmig.mode")}</div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {(["replace", "merge"] as const).map((m) => {
+                const active = migMode === m;
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setMigMode(m)}
+                    className={`rounded-lg border p-2.5 text-left transition-all cursor-pointer ${
+                      active
+                        ? "border-primary bg-accent text-accent-foreground ring-1 ring-primary/30"
+                        : "border-border bg-background hover:bg-accent/50"
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">
+                      {m === "replace" ? t("dbmig.modeReplace") : t("dbmig.modeMerge")}
+                    </div>
+                    <p className="mt-1 text-[11px] text-muted-foreground leading-snug">
+                      {m === "replace" ? t("dbmig.modeReplaceDesc") : t("dbmig.modeMergeDesc")}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={!sourceDSN.trim() || inspectingDB || migratingDB}
+              onClick={async () => {
+                setInspectingDB(true);
+                setMigrateError(null);
+                setMigrateResult(null);
+                try {
+                  const rep = await inspectLegacyDB(sourceDSN.trim());
+                  setSourceInspect(rep);
+                } catch (err) {
+                  setSourceInspect(null);
+                  setMigrateError(err instanceof Error ? err.message : "Failed to inspect database");
+                } finally {
+                  setInspectingDB(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium hover:bg-accent disabled:opacity-50 cursor-pointer"
+            >
+              {inspectingDB ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Database className="h-3.5 w-3.5" />}
+              {inspectingDB ? t("dbmig.inspecting") : t("dbmig.inspect")}
+            </button>
+
+            <button
+              type="button"
+              disabled={!sourceDSN.trim() || inspectingDB || migratingDB}
+              onClick={async () => {
+                if (migMode === "replace" && !window.confirm(t("dbmig.confirmReplace"))) {
+                  return;
+                }
+                setMigratingDB(true);
+                setMigrateError(null);
+                try {
+                  const res = await migrateLegacyDB(sourceDSN.trim(), migMode, false);
+                  setMigrateResult(res);
+                  setSourceInspect(res.source);
+                  await loadSettings();
+                } catch (err) {
+                  setMigrateError(err instanceof Error ? err.message : "Database migration failed");
+                } finally {
+                  setMigratingDB(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3.5 py-1.5 text-xs font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            >
+              {migratingDB ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ArrowRightLeft className="h-3.5 w-3.5" />}
+              {migratingDB ? t("dbmig.migrating") : t("dbmig.migrate")}
+            </button>
+          </div>
+
+          {migrateError && (
+            <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 font-mono text-xs text-rose-700 dark:text-rose-300">
+              {migrateError}
+            </div>
+          )}
+
+          {sourceInspect && (
+            <div className="rounded-lg border border-border bg-muted/30 p-3 space-y-2 font-mono text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold">
+                  Source: {sourceInspect.database_name} ({sourceInspect.version_hint})
+                </span>
+                <span className="text-muted-foreground">total={sourceInspect.total_rows} rows</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {Object.entries(sourceInspect.tables)
+                  .filter(([, cnt]) => cnt > 0)
+                  .map(([tbl, cnt]) => (
+                    <span key={tbl} className="rounded bg-background px-1.5 py-0.5 border border-border">
+                      {tbl}: {cnt}
+                    </span>
+                  ))}
+              </div>
+              {sourceInspect.conflicts && sourceInspect.conflicts.length > 0 && (
+                <div className="text-amber-700 dark:text-amber-300">
+                  Compatibility items: {sourceInspect.conflicts.join("; ")}
+                </div>
+              )}
+            </div>
+          )}
+
+          {migrateResult && (
+            <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 space-y-1.5 text-xs text-emerald-900 dark:text-emerald-200">
+              <div className="flex items-center gap-2 font-semibold">
+                <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+                <span>
+                  {t("dbmig.done")} ({migrateResult.mode} · {migrateResult.duration_ms}ms · +{migrateResult.backfilled_tokens} token telemetry rows)
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
+                {Object.entries(migrateResult.copied)
+                  .filter(([, cnt]) => cnt > 0)
+                  .map(([tbl, cnt]) => (
+                    <span key={tbl} className="rounded bg-card px-1.5 py-0.5 border border-emerald-500/30">
+                      {tbl}: {cnt}
+                    </span>
+                  ))}
+              </div>
+            </div>
+          )}
+        </section>
       )}
     </div>
   );

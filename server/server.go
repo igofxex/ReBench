@@ -123,6 +123,9 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/system/deps", s.handleSystemDeps)
 	mux.HandleFunc("POST /api/system/deps/repair", s.handleRepairDep)
+	mux.HandleFunc("GET /api/system/db/status", s.handleSystemDBStatus)
+	mux.HandleFunc("POST /api/system/db/inspect", s.handleSystemDBInspect)
+	mux.HandleFunc("POST /api/system/db/migrate", s.handleSystemDBMigrate)
 
 	mux.HandleFunc("GET /api/mcp/servers", s.handleListMCPServers)
 	mux.HandleFunc("POST /api/mcp/servers", s.handleUpsertMCPServer)

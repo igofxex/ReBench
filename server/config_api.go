@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -242,4 +243,83 @@ func (s *Server) handleRepairDep(w http.ResponseWriter, r *http.Request) {
 		"ok":     true,
 		"output": out,
 	})
+}
+
+func (s *Server) handleSystemDBStatus(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil || s.db.Pool == nil {
+		writeError(w, http.StatusServiceUnavailable, "database not initialized")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	rep, err := s.db.Inspect(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleSystemDBInspect(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		SourceDSN string `json:"source_dsn"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	rep, err := db.InspectDSN(ctx, body.SourceDSN)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleSystemDBMigrate(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil || s.db.Pool == nil {
+		writeError(w, http.StatusServiceUnavailable, "database not initialized")
+		return
+	}
+	var body struct {
+		SourceDSN string         `json:"source_dsn"`
+		Mode      db.MigrateMode `json:"mode"`
+		DryRun    bool           `json:"dry_run"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+
+	report, err := s.db.MigrateFromDSN(ctx, body.SourceDSN, db.MigrateOptions{
+		Mode:   body.Mode,
+		DryRun: body.DryRun,
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !report.DryRun {
+		if st, stErr := s.db.GetAppSettings(ctx); stErr == nil {
+			if s.engine != nil {
+				s.engine.Cfg.UseDocker = st.UseDocker
+				s.engine.Cfg.MaxTurns = st.MaxTurns
+				s.engine.Cfg.UnlimitedTurns = st.UnlimitedTurns
+				if st.RunTimeoutSec > 0 {
+					s.engine.Cfg.RunTimeout = time.Duration(st.RunTimeoutSec) * time.Second
+				}
+			}
+			if s.ic != nil {
+				s.ic.SetPermissionMode(st.PermissionMode)
+			}
+		}
+		if s.ic != nil {
+			s.ic.Invalidate()
+		}
+	}
+	writeJSON(w, http.StatusOK, report)
 }

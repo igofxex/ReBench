@@ -6,6 +6,8 @@ import type {
   ClaudeCodeStatus,
   CommanderMessage,
   CoverageStats,
+  DBInspectReport,
+  DBMigrateReport,
   DepsReport,
   EnvInfo,
   GraphOverview,
@@ -457,4 +459,35 @@ export async function clearClaudeCodeMessages(taskId?: number | string): Promise
   return requestJson<{ ok: boolean }>(`/api/claude-code/messages${qs}`, {
     method: "DELETE",
   });
+}
+
+export async function getSystemDBStatus(): Promise<DBInspectReport> {
+  return requestJson<DBInspectReport>("/api/system/db/status");
+}
+
+export async function inspectLegacyDB(sourceDSN: string): Promise<DBInspectReport> {
+  return requestJson<DBInspectReport>("/api/system/db/inspect", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ source_dsn: sourceDSN }),
+  });
+}
+
+export async function migrateLegacyDB(
+  sourceDSN: string,
+  mode: "replace" | "merge" = "replace",
+  dryRun = false,
+): Promise<DBMigrateReport> {
+  const res = await requestJson<DBMigrateReport>("/api/system/db/migrate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ source_dsn: sourceDSN, mode, dry_run: dryRun }),
+  });
+  if (!dryRun) {
+    invalidateCache("dash_tasks");
+    invalidateCache("dash_mcp");
+    invalidateCache("shell_llm");
+    invalidateCache("settings");
+  }
+  return res;
 }
