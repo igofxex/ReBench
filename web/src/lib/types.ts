@@ -237,11 +237,55 @@ export interface UpsertInterceptRulePayload {
   description: string;
 }
 
+export interface LiveToolStep {
+  tool_use_id: string;
+  tool: string;
+  summary: string;
+  detail?: string;
+  output?: string;
+  status: "running" | "ok" | "error" | string;
+  is_error?: boolean;
+}
+
+export interface LiveChatSnapshot {
+  task_id: number;
+  worker: string;
+  busy: boolean;
+  turn: number;
+  phase: "thinking" | "tool" | "text" | "idle" | string;
+  thinking?: string;
+  text?: string;
+  tools?: LiveToolStep[];
+  started_at: number;
+  updated_at: number;
+}
+
+export interface StreamProgress {
+  task_id: number;
+  worker: string;
+  kind: "turn_start" | "thinking_delta" | "text_delta" | "tool_use" | "tool_result" | "intercept_request" | "done" | "error" | string;
+  turn?: number;
+  text?: string;
+  tool?: string;
+  tool_use_id?: string;
+  summary?: string;
+  detail?: string;
+  is_error?: boolean;
+}
+
+export interface ChatTurnTrace {
+  turns?: number;
+  thinking?: string;
+  tools?: LiveToolStep[];
+  elapsed_ms?: number;
+}
+
 export interface ChatTurn {
   id: string;
   role: "user" | "assistant" | "system";
   content: string;
   timestamp: string;
+  trace?: ChatTurnTrace;
 }
 
 export interface MCPToolSpec {
@@ -313,12 +357,51 @@ export interface TestLLMProfileResult {
 export interface AppSettings {
   max_workers: number;
   max_turns: number;
+  unlimited_turns?: boolean;
   run_timeout_sec: number;
   use_docker: boolean;
   language: "zh" | "en" | string;
   permission_mode: "full_auto" | "balanced" | "strict" | string;
   claude_code_base_url?: string;
   claude_code_model?: string;
+}
+
+export interface TokenUsageAggregate {
+  total_tokens: number;
+  cache_hit_tokens: number;
+  cache_miss_tokens: number;
+  output_tokens: number;
+  requests: number;
+}
+
+export interface TokenUsageDay {
+  date: string;
+  total_tokens: number;
+  cache_hit_tokens: number;
+  cache_miss_tokens: number;
+  output_tokens: number;
+  requests: number;
+}
+
+export interface TokenUsageRecord {
+  id: number;
+  task_id?: number | null;
+  worker: string;
+  model: string;
+  provider: string;
+  cache_hit_tokens: number;
+  cache_miss_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  created_at: string;
+}
+
+export interface TokenUsageStats {
+  total: TokenUsageAggregate;
+  today: TokenUsageAggregate;
+  days: number;
+  daily: TokenUsageDay[];
+  history: TokenUsageRecord[];
 }
 
 export interface ClaudeCodeStatus {

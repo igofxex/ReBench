@@ -48,6 +48,43 @@ var defaultProbedTools = []string{
 	"rizin",
 }
 
+// InspectEnvCached returns a cached EnvReport when fresh (within 60s), avoiding
+// repeated expensive OS/WSL subprocess probes on every UI page open or poll.
+var (
+	envCacheMu     sync.Mutex
+	envCacheReport *EnvReport
+	envCacheAt     time.Time
+	envCacheTTL    = 60 * time.Second
+)
+
+// InvalidateEnvCache clears the cached environment probe so the next InspectEnvCached re-probes.
+func InvalidateEnvCache() {
+	envCacheMu.Lock()
+	envCacheReport = nil
+	envCacheAt = time.Time{}
+	envCacheMu.Unlock()
+}
+
+// InspectEnvCached returns a cached EnvReport if within TTL, otherwise runs InspectEnv.
+func InspectEnvCached(ctx context.Context) EnvReport {
+	envCacheMu.Lock()
+	if envCacheReport != nil && time.Since(envCacheAt) < envCacheTTL {
+		rep := *envCacheReport
+		envCacheMu.Unlock()
+		return rep
+	}
+	envCacheMu.Unlock()
+
+	rep := InspectEnv(ctx)
+
+	envCacheMu.Lock()
+	copyRep := rep
+	envCacheReport = &copyRep
+	envCacheAt = time.Now()
+	envCacheMu.Unlock()
+	return rep
+}
+
 // InspectEnv probes the local execution environment for compilers, debuggers,
 // static analysis tools, and Docker availability.
 func InspectEnv(ctx context.Context) EnvReport {

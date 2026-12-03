@@ -30,6 +30,7 @@ import {
   steerTaskIntent,
   updateSettings,
 } from "@/lib/api";
+import { getCached, isPageVisible, setCached } from "@/lib/cache";
 import { computeCoverage } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import type {
@@ -37,15 +38,19 @@ import type {
   AppSettings,
   BuildArtifact,
   ChatTurn,
+  ChatTurnTrace,
   CoverageStats,
   GraphOverview,
   InterceptAudit,
   InterceptPending,
+  LiveChatSnapshot,
+  StreamProgress,
   SymbolItem,
   Task,
 } from "@/lib/types";
 import { CenterPane } from "./center-pane";
 import { LeftPane } from "./left-pane";
+import { applyStreamProgress } from "./live-agent-trace";
 import { RightPane } from "./right-pane";
 import { StatusBadge } from "./status-badge";
 
@@ -55,29 +60,35 @@ const DEFAULT_SPLITS: [number, number, number] = [26, 48, 26];
 export function TaskWorkbench({ taskId }: { taskId: string }) {
   const { t } = useI18n();
 
-  const [task, setTask] = useState<Task | null>(null);
-  const [graph, setGraph] = useState<GraphOverview | null>(null);
-  const [symbols, setSymbols] = useState<SymbolItem[]>([]);
-  const [symbolsTotal, setSymbolsTotal] = useState<number>(0);
+  const [task, setTask] = useState<Task | null>(() => getCached<Task>(`wb_${taskId}_task`, 15_000)?.data ?? null);
+  const [graph, setGraph] = useState<GraphOverview | null>(() => getCached<GraphOverview>(`wb_${taskId}_graph`, 15_000)?.data ?? null);
+  const [symbols, setSymbols] = useState<SymbolItem[]>(() => getCached<SymbolItem[]>(`wb_${taskId}_symbols`, 20_000)?.data ?? []);
+  const [symbolsTotal, setSymbolsTotal] = useState<number>(() => getCached<number>(`wb_${taskId}_sym_total`, 20_000)?.data ?? 0);
   const [symbolsCoverage, setSymbolsCoverage] = useState<CoverageStats | null>(null);
   const [symbolKind, setSymbolKind] = useState<string>("");
   const [symbolQuery, setSymbolQuery] = useState<string>("");
 
-  const [artifacts, setArtifacts] = useState<BuildArtifact[]>([]);
+  const [artifacts, setArtifacts] = useState<BuildArtifact[]>(() => getCached<BuildArtifact[]>(`wb_${taskId}_arts`, 20_000)?.data ?? []);
   const [pendingItems, setPendingItems] = useState<InterceptPending[]>([]);
   const [auditItems, setAuditItems] = useState<InterceptAudit[]>([]);
   const [chatAgentMode, setChatAgentMode] = useState<"claudecode" | "mainagent">("claudecode");
   const [claudeTurns, setClaudeTurns] = useState<ChatTurn[]>([]);
   const [claudeBusy, setClaudeBusy] = useState<boolean>(false);
   const [mainTurns, setMainTurns] = useState<ChatTurn[]>([]);
+  const [liveClaudeTrace, setLiveClaudeTrace] = useState<LiveChatSnapshot | null>(null);
+  const [liveMainTrace, setLiveMainTrace] = useState<LiveChatSnapshot | null>(null);
 
-  const [activities, setActivities] = useState<Activity[]>([]);
+  const [activities, setActivities] = useState<Activity[]>(() => getCached<Activity[]>(`wb_${taskId}_acts`, 15_000)?.data ?? []);
   const activityMapRef = useRef<Map<number, Activity>>(new Map());
   const lastCursorRef = useRef<number>(0);
+  const initialCursorRef = useRef<number>(0);
+  const oldestIdRef = useRef<number>(0);
   const [lastCursor, setLastCursor] = useState<number>(0);
+  const [hasMoreEarlier, setHasMoreEarlier] = useState<boolean>(false);
+  const [loadingEarlier, setLoadingEarlier] = useState<boolean>(false);
   const [streamState, setStreamState] = useState<"connecting" | "live" | "reconnecting" | "offline">("connecting");
 
-  const [loading, setLoading] = useState<boolean>(true);
+  const [loading, setLoading] = useState<boolean>(() => !getCached<Task>(`wb_${taskId}_task`, 15_000));
   const [loadError, setLoadError] = useState<string | null>(null);
   const [controlBusy, setControlBusy] = useState<string | null>(null);
   const [controlError, setControlError] = useState<string | null>(null);
@@ -187,6 +198,10 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
         setSymbols(res.symbols);
         setSymbolsTotal(res.total);
         setSymbolsCoverage(res.coverage);
+        if (!k && !q) {
+          setCached(`wb_${taskId}_symbols`, res.symbols);
+          setCached(`wb_${taskId}_sym_total`, res.total);
+        }
       } catch {
         // Keep last good symbols on transient refresh error
       }
@@ -208,6 +223,9 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
       setArtifacts(artifactsData);
       setPendingItems(pendingData);
       setAuditItems(auditData);
+      setCached(`wb_${taskId}_task`, taskData);
+      setCached(`wb_${taskId}_graph`, graphData);
+      setCached(`wb_${taskId}_arts`, artifactsData);
       setLoadError(null);
       await refreshSymbols();
     } catch (err) {
@@ -247,12 +265,16 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
     getClaudeCodeThread(taskId)
       .then((res) => {
         setClaudeBusy(res.busy);
+        if (res.live?.busy) {
+          setLiveClaudeTrace(res.live);
+        }
         setClaudeTurns(
           res.messages.map((m) => ({
             id: `cc-${m.id}`,
             role: m.role === "assistant" ? "assistant" : "user",
             content: m.content,
             timestamp: m.created_at,
+            trace: (m.metadata as ChatTurnTrace | undefined) ?? undefined,
           })),
         );
       })
@@ -262,20 +284,27 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
   useEffect(() => {
     if (!claudeBusy) return;
     const timer = window.setInterval(() => {
+      if (!isPageVisible()) return;
       getClaudeCodeThread(taskId)
         .then((res) => {
           setClaudeBusy(res.busy);
+          if (res.live?.busy) {
+            setLiveClaudeTrace((prev) => prev ?? res.live ?? null);
+          } else if (!res.busy) {
+            setLiveClaudeTrace(null);
+          }
           setClaudeTurns(
             res.messages.map((m) => ({
               id: `cc-${m.id}`,
               role: m.role === "assistant" ? "assistant" : "user",
               content: m.content,
               timestamp: m.created_at,
+              trace: (m.metadata as ChatTurnTrace | undefined) ?? undefined,
             })),
           );
         })
         .catch(() => {});
-    }, 1800);
+    }, 3000);
     return () => window.clearInterval(timer);
   }, [claudeBusy, taskId]);
 
@@ -297,9 +326,22 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
     let flushTimer: number | null = null;
 
     activityMapRef.current = new Map<number, Activity>();
-    lastCursorRef.current = 0;
-    setActivities([]);
-    setLastCursor(0);
+    const cachedActs = getCached<Activity[]>(`wb_${taskId}_acts`, 15_000)?.data ?? [];
+    if (cachedActs.length > 0) {
+      for (const act of cachedActs) {
+        activityMapRef.current.set(act.id, act);
+        if (act.id > lastCursorRef.current) lastCursorRef.current = act.id;
+      }
+      setActivities(cachedActs);
+      setLastCursor(lastCursorRef.current);
+    } else {
+      lastCursorRef.current = 0;
+      setActivities([]);
+      setLastCursor(0);
+    }
+    initialCursorRef.current = lastCursorRef.current;
+    oldestIdRef.current = cachedActs.length > 0 ? cachedActs[0].id : 0;
+    setHasMoreEarlier(false);
     setStreamState("connecting");
 
     const scheduleDataRefresh = () => {
@@ -309,7 +351,7 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
         if (!cancelled) {
           void refreshAllData();
         }
-      }, 1200);
+      }, 1500);
     };
 
     const mergeActivities = (incoming: Activity[]) => {
@@ -324,6 +366,9 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
         if (act.id > lastCursorRef.current) {
           lastCursorRef.current = act.id;
         }
+        if (oldestIdRef.current === 0 || act.id < oldestIdRef.current) {
+          oldestIdRef.current = act.id;
+        }
       }
       if (changed && !cancelled) {
         // Cap in-memory timeline window to the latest 600 events so huge runs never stall the browser.
@@ -335,9 +380,12 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
             nextMap.set(item.id, item);
           }
           activityMapRef.current = nextMap;
+          oldestIdRef.current = trimmed.length > 0 ? trimmed[0].id : 0;
         }
+        const arr = Array.from(activityMapRef.current.values());
         setLastCursor(lastCursorRef.current);
-        setActivities(Array.from(activityMapRef.current.values()));
+        setActivities(arr);
+        setCached(`wb_${taskId}_acts`, arr.slice(-200));
       }
     };
 
@@ -368,6 +416,25 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
         if (!cancelled) setStreamState("live");
       };
 
+      es.addEventListener("live_delta", (evt) => {
+        if (cancelled) return;
+        try {
+          const ev = JSON.parse((evt as MessageEvent).data) as StreamProgress;
+          if (!ev || !ev.kind) return;
+          if (ev.kind === "intercept_request") {
+            void refreshInterceptOnly();
+            return;
+          }
+          if (ev.worker === "claudecode") {
+            setLiveClaudeTrace((prev) => applyStreamProgress(prev, ev));
+          } else if (ev.worker === "mainagent") {
+            setLiveMainTrace((prev) => applyStreamProgress(prev, ev));
+          }
+        } catch {
+          // ignore malformed delta
+        }
+      });
+
       es.onmessage = (evt) => {
         if (cancelled) return;
         try {
@@ -375,6 +442,9 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
           if (!parsed || typeof parsed.id !== "number") return;
           queueSSEActivity(parsed);
 
+          if (parsed.id <= initialCursorRef.current) {
+            return;
+          }
           if (parsed.kind === "intercept_request") {
             void refreshInterceptOnly();
           } else if (
@@ -409,17 +479,22 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
 
     const bootstrap = async () => {
       try {
-        const hist = await getActivityHistory(taskId, 200);
+        const hist = await getActivityHistory(taskId, 200, { tail: true });
         if (cancelled) return;
         mergeActivities(hist.items);
+        setHasMoreEarlier(Boolean(hist.has_more));
+        if (hist.oldest_id && hist.oldest_id > 0) {
+          oldestIdRef.current = hist.oldest_id;
+        }
         const startCursor = Math.max(hist.cursor || 0, lastCursorRef.current);
+        initialCursorRef.current = startCursor;
         lastCursorRef.current = startCursor;
         setLastCursor(startCursor);
         connectStream(startCursor);
       } catch {
         if (!cancelled) {
           setStreamState("reconnecting");
-          connectStream(0);
+          connectStream(lastCursorRef.current);
         }
       }
     };
@@ -435,15 +510,34 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
     };
   }, [taskId, refreshAllData, refreshInterceptOnly]);
 
+  const handleLoadEarlier = useCallback(async () => {
+    if (loadingEarlier || oldestIdRef.current <= 1) return;
+    setLoadingEarlier(true);
+    try {
+      const older = await getActivityHistory(taskId, 200, { before: oldestIdRef.current });
+      if (older.items.length > 0) {
+        for (const act of older.items) {
+          activityMapRef.current.set(act.id, act);
+        }
+        oldestIdRef.current = older.items[0].id;
+        setActivities(Array.from(activityMapRef.current.values()));
+      }
+      setHasMoreEarlier(Boolean(older.has_more));
+    } finally {
+      setLoadingEarlier(false);
+    }
+  }, [loadingEarlier, taskId]);
+
   useEffect(() => {
     const timer = window.setInterval(() => {
-      void refreshInterceptOnly();
-      if (task?.status === "running" || task?.status === "queued" || task?.status === "paused") {
+      if (!isPageVisible()) return;
+      if (task?.status === "running" || task?.status === "queued" || task?.status === "paused" || streamState !== "live") {
+        void refreshInterceptOnly();
         void refreshAllData();
       }
-    }, 5000);
+    }, 6000);
     return () => window.clearInterval(timer);
-  }, [task?.status, refreshAllData, refreshInterceptOnly]);
+  }, [task?.status, streamState, refreshAllData, refreshInterceptOnly]);
 
   const handleControl = async (action: "start" | "pause" | "resume") => {
     setControlBusy(action);
@@ -466,6 +560,7 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
   const handleSendChat = async (message: string) => {
     const modeAtSend = chatAgentMode;
     const setter = modeAtSend === "claudecode" ? setClaudeTurns : setMainTurns;
+    const setLive = modeAtSend === "claudecode" ? setLiveClaudeTrace : setLiveMainTrace;
     const userTurn: ChatTurn = {
       id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       role: "user",
@@ -473,41 +568,58 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
       timestamp: new Date().toISOString(),
     };
     setter((prev) => [...prev, userTurn]);
-    if (modeAtSend === "claudecode") {
-      const res = await sendClaudeCodeChat(message, Number(taskId));
-      if (res.messages && res.messages.length > 0) {
-        setClaudeTurns(
-          res.messages.map((m) => ({
-            id: `cc-${m.id}`,
-            role: m.role === "assistant" ? "assistant" : "user",
-            content: m.content,
-            timestamp: m.created_at,
-          })),
-        );
+    setLive({
+      task_id: Number(taskId),
+      worker: modeAtSend,
+      busy: true,
+      turn: 1,
+      phase: "thinking",
+      thinking: "",
+      text: "",
+      tools: [],
+      started_at: Date.now(),
+      updated_at: Date.now(),
+    });
+    try {
+      if (modeAtSend === "claudecode") {
+        const res = await sendClaudeCodeChat(message, Number(taskId));
+        if (res.messages && res.messages.length > 0) {
+          setClaudeTurns(
+            res.messages.map((m) => ({
+              id: `cc-${m.id}`,
+              role: m.role === "assistant" ? "assistant" : "user",
+              content: m.content,
+              timestamp: m.created_at,
+              trace: (m.metadata as ChatTurnTrace | undefined) ?? undefined,
+            })),
+          );
+        } else {
+          setClaudeTurns((prev) => [
+            ...prev,
+            {
+              id: `cc-a-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              role: "assistant",
+              content: res.reply,
+              timestamp: new Date().toISOString(),
+            },
+          ]);
+        }
       } else {
-        setClaudeTurns((prev) => [
+        const res = await sendTaskChat(taskId, message);
+        setMainTurns((prev) => [
           ...prev,
           {
-            id: `cc-a-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
             role: "assistant",
             content: res.reply,
             timestamp: new Date().toISOString(),
           },
         ]);
       }
-    } else {
-      const res = await sendTaskChat(taskId, message);
-      setMainTurns((prev) => [
-        ...prev,
-        {
-          id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          role: "assistant",
-          content: res.reply,
-          timestamp: new Date().toISOString(),
-        },
-      ]);
+      await refreshAllData();
+    } finally {
+      setLive(null);
     }
-    await refreshAllData();
   };
 
   const handleSteerIntent = async (intentId: number, message: string) => {
@@ -735,6 +847,9 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
               taskStatus={task?.status}
               streamState={streamState}
               lastCursor={lastCursor}
+              hasMoreEarlier={hasMoreEarlier}
+              loadingEarlier={loadingEarlier}
+              onLoadEarlier={() => void handleLoadEarlier()}
               isMaximized={focusedPane === "center"}
               onToggleMaximize={() => toggleFocus("center")}
             />
@@ -774,6 +889,7 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
               chatMode={chatAgentMode}
               onChangeChatMode={setChatAgentMode}
               chatBusy={claudeBusy}
+              liveTrace={chatAgentMode === "claudecode" ? liveClaudeTrace : liveMainTrace}
               isMaximized={focusedPane === "right"}
               onToggleMaximize={() => toggleFocus("right")}
             />

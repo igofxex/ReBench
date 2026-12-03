@@ -43,6 +43,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, emit EmitFunc) (goalMe
 	taskDir := ensureTaskDir(p.cfg.WorkDir, taskID)
 	samplesDir := ensureSamplesDir(p.cfg.WorkDir, taskID)
 	configureGuardSamplesDir(p.cfg.Guard, samplesDir)
+	configureGuardWorkDir(p.cfg.Guard, p.cfg.WorkDir)
 
 	ov, err := p.cfg.DB.GraphOverview(ctx, taskID)
 	if err != nil {
@@ -66,6 +67,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, emit EmitFunc) (goalMe
 		UseDocker:  p.cfg.UseDocker,
 		TaskID:     taskID,
 		Worker:     "planner",
+		WorkDir:    p.cfg.WorkDir,
 		RunDir:     taskDir,
 		SamplesDir: samplesDir,
 		Callbacks:  p.cb,
@@ -88,23 +90,25 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, emit EmitFunc) (goalMe
 	}
 
 	maxTurns := p.cfg.MaxTurns
-	if maxTurns <= 0 {
-		maxTurns = 12
+	if maxTurns <= 0 || maxTurns > 32 {
+		maxTurns = 24
 	}
 
 	runRes, runErr := RunLoop(ctx, RunOptions{
-		TaskID:     taskID,
-		Worker:     "planner",
-		RunDir:     taskDir,
-		Model:      p.cfg.Model,
-		System:     sysPrompt,
-		UserPrompt: userPrompt,
-		MaxTurns:   maxTurns,
-		RunTimeout: p.cfg.RunTimeout,
-		Provider:   p.cfg.Provider,
-		Tools:      BuildPlannerTools(tc),
-		Guard:      p.cfg.Guard,
-		Emit:       wrappedEmit,
+		TaskID:      taskID,
+		Worker:      "planner",
+		RunDir:      taskDir,
+		Model:       p.cfg.Model,
+		System:      sysPrompt,
+		UserPrompt:  userPrompt,
+		MaxTurns:    maxTurns,
+		RunTimeout:  p.cfg.RunTimeout,
+		Provider:    p.cfg.Provider,
+		Tools:       BuildPlannerTools(tc),
+		Guard:       p.cfg.Guard,
+		Emit:        wrappedEmit,
+		OnStream:    p.cb.OnStream,
+		RecordUsage: p.cb.RecordUsage,
 	})
 
 	// Always persist latest todo snapshot even if the run hit a turn limit.

@@ -151,6 +151,32 @@ func (d *DB) ListSamples(ctx context.Context, taskID int64) ([]Sample, error) {
 	return out, nil
 }
 
+// ListSamplesByTaskIDs fetches samples for multiple tasks in one batched query.
+func (d *DB) ListSamplesByTaskIDs(ctx context.Context, taskIDs []int64) (map[int64][]Sample, error) {
+	out := make(map[int64][]Sample, len(taskIDs))
+	if len(taskIDs) == 0 {
+		return out, nil
+	}
+	const q = `SELECT ` + sampleColumns + ` FROM samples WHERE task_id = ANY($1) ORDER BY task_id ASC, id ASC`
+	rows, err := d.Pool.Query(ctx, q, taskIDs)
+	if err != nil {
+		return nil, fmt.Errorf("batch list samples: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		s, err := scanSample(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan sample: %w", err)
+		}
+		out[s.TaskID] = append(out[s.TaskID], s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate batch samples: %w", err)
+	}
+	return out, nil
+}
+
 // GetSample fetches a single sample by ID.
 func (d *DB) GetSample(ctx context.Context, sampleID int64) (*Sample, error) {
 	const q = `SELECT ` + sampleColumns + ` FROM samples WHERE id = $1`
@@ -345,6 +371,65 @@ func (d *DB) TaskCoverage(ctx context.Context, taskID int64) (CoverageStats, err
 		stats.Percent = float64(stats.AnalyzedSymbols) * 100.0 / float64(stats.TotalSymbols)
 	}
 	return stats, nil
+}
+
+// TaskCoverageByTaskIDs computes symbol and function coverage for multiple tasks in one batched query.
+func (d *DB) TaskCoverageByTaskIDs(ctx context.Context, taskIDs []int64) (map[int64]CoverageStats, error) {
+	out := make(map[int64]CoverageStats, len(taskIDs))
+	if len(taskIDs) == 0 {
+		return out, nil
+	}
+	const q = `
+		SELECT
+			smp.task_id,
+			COUNT(*) FILTER (WHERE s.kind = 'function') AS total_functions,
+			COUNT(*) FILTER (WHERE s.kind = 'function' AND (
+				s.analyzed OR EXISTS (
+					SELECT 1 FROM analysis_anchors aa
+					JOIN analysis_nodes an ON an.id = aa.node_id
+					WHERE aa.symbol_id = s.id
+					  AND an.kind IN ('fact','conclusion')
+					  AND an.state IN ('confirmed','origin')
+				)
+			)) AS analyzed_functions,
+			COUNT(*) AS total_symbols,
+			COUNT(*) FILTER (WHERE
+				s.analyzed OR EXISTS (
+					SELECT 1 FROM analysis_anchors aa
+					JOIN analysis_nodes an ON an.id = aa.node_id
+					WHERE aa.symbol_id = s.id
+					  AND an.kind IN ('fact','conclusion')
+					  AND an.state IN ('confirmed','origin')
+				)
+			) AS analyzed_symbols
+		FROM symbols s
+		JOIN samples smp ON smp.id = s.sample_id
+		WHERE smp.task_id = ANY($1)
+		GROUP BY smp.task_id
+	`
+	rows, err := d.Pool.Query(ctx, q, taskIDs)
+	if err != nil {
+		return nil, fmt.Errorf("batch task coverage: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var tid int64
+		var stats CoverageStats
+		if err := rows.Scan(&tid, &stats.TotalFunctions, &stats.AnalyzedFunctions, &stats.TotalSymbols, &stats.AnalyzedSymbols); err != nil {
+			return nil, fmt.Errorf("scan batch coverage: %w", err)
+		}
+		if stats.TotalFunctions > 0 {
+			stats.Percent = float64(stats.AnalyzedFunctions) * 100.0 / float64(stats.TotalFunctions)
+		} else if stats.TotalSymbols > 0 {
+			stats.Percent = float64(stats.AnalyzedSymbols) * 100.0 / float64(stats.TotalSymbols)
+		}
+		out[tid] = stats
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate batch coverage: %w", err)
+	}
+	return out, nil
 }
 
 const buildArtifactColumns = `id, task_id, intent_id, lang, source_path, binary_path, compile_cmd, compile_ok, exit_code, stdout_preview, stderr_preview, match_passed, match_total, diff_summary, created_at`

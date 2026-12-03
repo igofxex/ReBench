@@ -32,6 +32,7 @@ const DefaultClaudeCodeBaseURL = ""
 type AppSettings struct {
 	MaxWorkers        int    `json:"max_workers"`
 	MaxTurns          int    `json:"max_turns"`
+	UnlimitedTurns    bool   `json:"unlimited_turns"`
 	RunTimeoutSec     int    `json:"run_timeout_sec"`
 	UseDocker         bool   `json:"use_docker"`
 	Language          string `json:"language"`        // zh | en
@@ -66,8 +67,9 @@ func NormalizePermissionMode(mode string) string {
 func DefaultAppSettings() AppSettings {
 	return AppSettings{
 		MaxWorkers:        3,
-		MaxTurns:          24,
-		RunTimeoutSec:     180,
+		MaxTurns:          200,
+		UnlimitedTurns:    false,
+		RunTimeoutSec:     900,
 		UseDocker:         true,
 		Language:          "zh",
 		PermissionMode:    "balanced",
@@ -311,11 +313,11 @@ func (d *DB) GetAppSettings(ctx context.Context) (AppSettings, error) {
 	if out.MaxWorkers <= 0 {
 		out.MaxWorkers = 3
 	}
-	if out.MaxTurns <= 0 {
-		out.MaxTurns = 24
+	if out.MaxTurns <= 0 && !out.UnlimitedTurns {
+		out.MaxTurns = 200
 	}
 	if out.RunTimeoutSec <= 0 {
-		out.RunTimeoutSec = 180
+		out.RunTimeoutSec = 900
 	}
 	if out.Language != "en" {
 		out.Language = "zh"
@@ -333,11 +335,13 @@ func (d *DB) SaveAppSettings(ctx context.Context, s AppSettings) (AppSettings, e
 	if s.MaxWorkers <= 0 {
 		s.MaxWorkers = 3
 	}
-	if s.MaxTurns <= 0 {
-		s.MaxTurns = 24
+	if s.UnlimitedTurns {
+		s.MaxTurns = 0
+	} else if s.MaxTurns <= 0 {
+		s.MaxTurns = 200
 	}
 	if s.RunTimeoutSec <= 0 {
-		s.RunTimeoutSec = 180
+		s.RunTimeoutSec = 900
 	}
 	if s.Language != "en" {
 		s.Language = "zh"
@@ -380,11 +384,14 @@ func (d *DB) ListCommanderMessages(ctx context.Context, taskID *int64, limit int
 		tid = *taskID
 	}
 	rows, err := d.Pool.Query(ctx, `
-		SELECT id, task_id, role, agent_kind, content, metadata, created_at
-		FROM commander_messages
-		WHERE COALESCE(task_id, 0) = $1
+		SELECT id, task_id, role, agent_kind, content, metadata, created_at FROM (
+			SELECT id, task_id, role, agent_kind, content, metadata, created_at
+			FROM commander_messages
+			WHERE COALESCE(task_id, 0) = $1
+			ORDER BY id DESC
+			LIMIT $2
+		) sub
 		ORDER BY id ASC
-		LIMIT $2
 	`, tid, limit)
 	if err != nil {
 		return nil, err

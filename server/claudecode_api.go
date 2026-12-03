@@ -3,10 +3,12 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -82,10 +84,70 @@ func (s *Server) handleClaudeCodeMessages(w http.ResponseWriter, r *http.Request
 		return
 	}
 	busy := s.engine != nil && s.engine.IsClaudeCodeBusy(tid)
+	var live *LiveChatSnapshot
+	if s.engine != nil && s.engine.Broadcaster != nil {
+		live = s.engine.Broadcaster.GetLiveChat(tid, "claudecode")
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"messages": msgs,
 		"busy":     busy,
+		"live":     live,
 	})
+}
+
+func (s *Server) handleClaudeCodeStream(w http.ResponseWriter, r *http.Request) {
+	_, tid := parseOptionalTaskID(r)
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	if s.engine == nil || s.engine.Broadcaster == nil {
+		writeError(w, http.StatusServiceUnavailable, "broadcaster not initialized")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	ch, unsub := s.engine.Broadcaster.SubscribeStream(tid)
+	defer unsub()
+
+	if snap := s.engine.Broadcaster.GetLiveChat(tid, "claudecode"); snap != nil {
+		if b, err := json.Marshal(snap); err == nil {
+			_, _ = fmt.Fprintf(w, "event: snapshot\ndata: %s\n\n", b)
+			flusher.Flush()
+		}
+	} else if snap := s.engine.Broadcaster.GetLiveChat(tid, "mainagent"); snap != nil && tid > 0 {
+		if b, err := json.Marshal(snap); err == nil {
+			_, _ = fmt.Fprintf(w, "event: snapshot\ndata: %s\n\n", b)
+			flusher.Flush()
+		}
+	}
+
+	ctx := r.Context()
+	ping := time.NewTicker(20 * time.Second)
+	defer ping.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			if b, err := json.Marshal(ev); err == nil {
+				_, _ = fmt.Fprintf(w, "event: live_delta\ndata: %s\n\n", b)
+				flusher.Flush()
+			}
+		case <-ping.C:
+			_, _ = fmt.Fprint(w, ": ping\n\n")
+			flusher.Flush()
+		}
+	}
 }
 
 func (s *Server) handleClaudeCodeClear(w http.ResponseWriter, r *http.Request) {

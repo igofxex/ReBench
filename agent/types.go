@@ -35,11 +35,13 @@ type ToolDef struct {
 // StreamEvent represents a single incremental streaming chunk from an LLMProvider.
 // Kind is one of "thinking", "text", "tool_call", "usage", or "done".
 type StreamEvent struct {
-	Kind         string    `json:"kind"`
-	Text         string    `json:"text,omitempty"`
-	ToolCall     *ToolCall `json:"tool_call,omitempty"`
-	InputTokens  int       `json:"input_tokens,omitempty"`
-	OutputTokens int       `json:"output_tokens,omitempty"`
+	Kind            string    `json:"kind"`
+	Text            string    `json:"text,omitempty"`
+	ToolCall        *ToolCall `json:"tool_call,omitempty"`
+	InputTokens     int       `json:"input_tokens,omitempty"`
+	OutputTokens    int       `json:"output_tokens,omitempty"`
+	CacheHitTokens  int       `json:"cache_hit_tokens,omitempty"`
+	CacheMissTokens int       `json:"cache_miss_tokens,omitempty"`
 }
 
 // LLMRequest carries the full prompt, message history, and available tools for one turn.
@@ -53,12 +55,14 @@ type LLMRequest struct {
 
 // LLMResponse is the aggregated final response from one streaming LLM turn.
 type LLMResponse struct {
-	Thinking     string     `json:"thinking,omitempty"`
-	Text         string     `json:"text,omitempty"`
-	ToolCalls    []ToolCall `json:"tool_calls,omitempty"`
-	InputTokens  int        `json:"input_tokens,omitempty"`
-	OutputTokens int        `json:"output_tokens,omitempty"`
-	StopReason   string     `json:"stop_reason,omitempty"`
+	Thinking        string     `json:"thinking,omitempty"`
+	Text            string     `json:"text,omitempty"`
+	ToolCalls       []ToolCall `json:"tool_calls,omitempty"`
+	InputTokens     int        `json:"input_tokens,omitempty"`
+	OutputTokens    int        `json:"output_tokens,omitempty"`
+	CacheHitTokens  int        `json:"cache_hit_tokens,omitempty"`
+	CacheMissTokens int        `json:"cache_miss_tokens,omitempty"`
+	StopReason      string     `json:"stop_reason,omitempty"`
 }
 
 // LLMProvider streams a single assistant turn and emits incremental StreamEvents.

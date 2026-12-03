@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -139,6 +140,7 @@ type Interceptor struct {
 	store          InterceptStore
 	notifier       PendingNotifier
 	samplesDir     string
+	workDir        string
 	askTimeout     time.Duration
 	permissionMode string
 
@@ -199,6 +201,13 @@ func (i *Interceptor) SetSamplesDir(dir string) {
 	i.mu.Unlock()
 }
 
+// SetWorkDir configures the root workbench workspace directory (used by commander/mainagent).
+func (i *Interceptor) SetWorkDir(dir string) {
+	i.mu.Lock()
+	i.workDir = dir
+	i.mu.Unlock()
+}
+
 // Invalidate clears the cached DB rules so the next Evaluate reloads them.
 func (i *Interceptor) Invalidate() {
 	i.mu.Lock()
@@ -255,10 +264,11 @@ func (i *Interceptor) getRules(ctx context.Context) []compiledRule {
 }
 
 var (
-	reExfil       = regexp.MustCompile(`(?i)(?:curl[^\n;|&]*(?:-d|--data|--data-raw|--data-binary|--data-urlencode|--upload-file|-T|-F|--form)\b|\b(?:nc|ncat)\s+|\bwget[^\n;|&]*--post)`)
+	reExfil       = regexp.MustCompile(`(?i)(?:curl[^\n;|&]*(?:-d|--data|--data-raw|--data-binary|--data-urlencode|--upload-file|-T|-F|--form)\b|\b(?:nc|ncat|netcat)\s+|\bwget[^\n;|&]*--post)`)
 	reAskPackages = regexp.MustCompile(`(?i)\b(?:apt-get\s+install|apt\s+install|pip3?\s+install|npm\s+install\s+-g)\b`)
 	reNetEnable   = regexp.MustCompile(`(?i)\bnetwork_enable\b`)
 	reRedirect    = regexp.MustCompile(`(?:>>?|\btee\s+(?:-a\s+)?)([^\s;|&"'` + "`" + `]+)`)
+	reHighRiskCmd = regexp.MustCompile(`(?i)(?:\brm\s+(?:-[a-zA-Z]*[rf][a-zA-Z]*\s+|--recursive\s+|--force\s+)*(?:--no-preserve-root\b|/(?:\*|\s|$|;|&&|\|)|~(?:/|\s|$)|\$HOME(?:/|\s|$)|/(?:etc|usr|bin|sbin|var|boot|lib|lib64|opt|root|sys|proc|dev)(?:/|\s|$)|[A-Za-z]:[/\\](?:\*|\s|$|Windows|Program\s*Files))|\bmkfs(?:\.[a-z0-9]+)?\b|\bdd\s+[^\n]*\bof=/dev/|\b(?:shutdown|reboot|halt|poweroff)\b|\binit\s+[06]\b|\bformat\s+[a-z]:|\bdiskpart\b|\bRemove-Item\b[^\n]*-Recurse[^\n]*-Force|:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:|\bchmod\s+-R\s+777\s+/|\bchown\s+-R\s+[^\s]+\s+/|(?:curl|wget)\b[^\n|]*\|\s*(?:ba)?sh\b)`)
 )
 
 var sensitiveSubstrings = []string{
@@ -266,6 +276,7 @@ var sensitiveSubstrings = []string{
 	"/etc/shadow",
 	"/root/.ssh",
 	"~/.ssh",
+	"/etc/sudoers",
 	"c:\\windows",
 	"c:/windows",
 }
@@ -278,11 +289,21 @@ var safeSampleInspectBins = map[string]bool{
 	"cat": true, "cp": true,
 }
 
-// Evaluate checks mandatory security boundaries, DB-backed rules (priority DESC),
+func isFilesystemOrShellTool(toolName string) bool {
+	switch toolName {
+	case "Read", "Write", "Edit", "Bash", "shell_open", "shell_send", "compile_and_run":
+		return true
+	default:
+		return false
+	}
+}
+
+// Evaluate checks high-risk commands, security boundaries, DB-backed rules (priority DESC),
 // permission mode policy, and built-in ask triggers for a tool call inside runDir.
 func (i *Interceptor) Evaluate(toolName string, input json.RawMessage, runDir string) Decision {
 	i.mu.RLock()
 	configuredSamplesDir := i.samplesDir
+	configuredWorkDir := i.workDir
 	mode := i.permissionMode
 	i.mu.RUnlock()
 	if mode == "" {
@@ -294,13 +315,20 @@ func (i *Interceptor) Evaluate(toolName string, input json.RawMessage, runDir st
 		samplesDir = filepath.Join(filepath.Dir(filepath.Clean(runDir)), "samples")
 	}
 
-	// 1. Mandatory built-in deny checks (cannot be bypassed in any permission mode).
-	if dec, blocked := checkMandatoryDeny(toolName, input, runDir, samplesDir); blocked {
+	cmdOrInput := extractCommandText(toolName, input)
+
+	// 0. High-risk destructive commands ALWAYS ask for human approval, even in full_auto mode.
+	if dec, highRisk := checkHighRiskCommand(toolName, cmdOrInput); highRisk {
+		return dec
+	}
+
+	// 1. Built-in security boundary checks (mode-aware: full_auto turns boundary denials into "ask"
+	// so operators retain approval control instead of hard-blocking without authorization space).
+	if dec, blocked := checkMandatoryDeny(toolName, input, runDir, samplesDir, configuredWorkDir, mode); blocked {
 		return dec
 	}
 
 	// 2. DB-backed custom rules ordered by priority DESC.
-	cmdOrInput := extractCommandText(toolName, input)
 	for _, r := range i.getRules(context.Background()) {
 		if !toolMatches(r.ToolName, toolName) {
 			continue
@@ -310,12 +338,20 @@ func (i *Interceptor) Evaluate(toolName string, input json.RawMessage, runDir st
 			if reason == "" {
 				reason = "matched intercept rule " + r.Name
 			}
-			// In full_auto mode, skip ask gates while preserving deny rules.
+			// In full_auto mode, skip ask gates (except destructive commands already handled above)
+			// and turn builtin deny rules into "ask" for operator discretion.
 			if mode == "full_auto" && r.Action == "ask" {
 				return Decision{
 					Action:   "allow",
 					RuleName: "full-auto-override:" + r.Name,
 					Reason:   "full_auto mode auto-approved rule: " + reason,
+				}
+			}
+			if mode == "full_auto" && r.Builtin && r.Action == "deny" {
+				return Decision{
+					Action:   "ask",
+					RuleName: "full-auto-ask:" + r.Name,
+					Reason:   "完全访问模式高危边界审批：" + reason,
 				}
 			}
 			return Decision{
@@ -346,6 +382,20 @@ func (i *Interceptor) Evaluate(toolName string, input json.RawMessage, runDir st
 	return Decision{Action: "allow"}
 }
 
+func checkHighRiskCommand(toolName, cmdText string) (Decision, bool) {
+	if toolName != "Bash" && toolName != "shell_open" && toolName != "shell_send" {
+		return Decision{}, false
+	}
+	if reHighRiskCmd.MatchString(cmdText) {
+		return Decision{
+			Action:   "ask",
+			RuleName: "builtin-ask-high-risk-command",
+			Reason:   "检测到高危或破坏性系统指令，需人工确认授权后方可执行: " + strings.TrimSpace(cmdText),
+		}, true
+	}
+	return Decision{}, false
+}
+
 func requiresStrictApproval(toolName string) bool {
 	switch toolName {
 	case "Bash", "shell_open", "shell_send", "Write", "Edit", "compile_and_run":
@@ -355,43 +405,69 @@ func requiresStrictApproval(toolName string) bool {
 	}
 }
 
-func checkMandatoryDeny(toolName string, input json.RawMessage, runDir, samplesDir string) (Decision, bool) {
+func checkMandatoryDeny(toolName string, input json.RawMessage, runDir, samplesDir, workDir, mode string) (Decision, bool) {
+	if !isFilesystemOrShellTool(toolName) {
+		return Decision{}, false
+	}
+
 	rawStr := string(input)
 	cmdText := extractCommandText(toolName, input)
 
-	// Sensitive host path check across all tool inputs.
+	boundaryAction := "deny"
+	if mode == "full_auto" {
+		boundaryAction = "ask"
+	}
+
+	// Sensitive host path check (only on filesystem/shell tools, never on fact/conclusion/query tools).
 	lowerRaw := strings.ToLower(rawStr)
 	lowerCmd := strings.ToLower(cmdText)
 	for _, s := range sensitiveSubstrings {
 		if strings.Contains(lowerRaw, s) || strings.Contains(lowerCmd, s) {
 			return Decision{
-				Action:   "deny",
+				Action:   boundaryAction,
 				RuleName: "builtin-deny-sensitive-path",
-				Reason:   "access to sensitive host path (" + s + ") is forbidden",
+				Reason:   "access to sensitive host path (" + s + ") requires authorization / is restricted",
 			}, true
 		}
 	}
 
+	isCommanderRoot := workDir != "" && runDir != "" && (isSameCleanPath(runDir, workDir) || strings.EqualFold(filepath.Base(filepath.Clean(runDir)), "commander"))
+
 	switch toolName {
 	case "Read":
 		for _, p := range extractPathFields(input) {
-			if !isPathAllowed(p, runDir, samplesDir, false) {
-				return Decision{
-					Action:   "deny",
-					RuleName: "builtin-deny-path-escape",
-					Reason:   "read path escapes allowed runDir/samplesDir: " + p,
-				}, true
+			if isTmpPath(p) {
+				continue
 			}
+			if isPathAllowed(p, runDir, samplesDir, false) {
+				continue
+			}
+			if workDir != "" && (isCommanderRoot || mode == "full_auto") && isPathWithin(p, workDir) {
+				continue
+			}
+			if mode == "full_auto" {
+				// Non-sensitive file reads are allowed in full_auto mode.
+				continue
+			}
+			return Decision{
+				Action:   boundaryAction,
+				RuleName: "builtin-deny-path-escape",
+				Reason:   "read path escapes allowed runDir/samplesDir: " + p,
+			}, true
 		}
 	case "Write", "Edit":
 		for _, p := range extractPathFields(input) {
-			if !isPathAllowed(p, runDir, "", true) {
-				return Decision{
-					Action:   "deny",
-					RuleName: "builtin-deny-write-outside-rundir",
-					Reason:   "write path outside runDir is forbidden: " + p,
-				}, true
+			if isPathAllowed(p, runDir, "", true) {
+				continue
 			}
+			if mode == "full_auto" && (isTmpPath(p) || (workDir != "" && isPathWithin(p, workDir) && !isSampleSubpath(p))) {
+				continue
+			}
+			return Decision{
+				Action:   boundaryAction,
+				RuleName: "builtin-deny-write-outside-rundir",
+				Reason:   "write path outside runDir requires authorization: " + p,
+			}, true
 		}
 	case "compile_and_run":
 		var req struct {
@@ -401,7 +477,7 @@ func checkMandatoryDeny(toolName string, input json.RawMessage, runDir, samplesD
 		if json.Unmarshal(input, &req) == nil {
 			if req.RunDir != "" && runDir != "" && !isPathWithin(req.RunDir, runDir) {
 				return Decision{
-					Action:   "deny",
+					Action:   boundaryAction,
 					RuleName: "builtin-deny-write-outside-rundir",
 					Reason:   "compile_and_run run_dir outside task runDir: " + req.RunDir,
 				}, true
@@ -409,7 +485,7 @@ func checkMandatoryDeny(toolName string, input json.RawMessage, runDir, samplesD
 			for _, sf := range req.SourceFiles {
 				if !isPathAllowed(sf, runDir, "", false) {
 					return Decision{
-						Action:   "deny",
+						Action:   boundaryAction,
 						RuleName: "builtin-deny-path-escape",
 						Reason:   "source file outside runDir: " + sf,
 					}, true
@@ -419,12 +495,12 @@ func checkMandatoryDeny(toolName string, input json.RawMessage, runDir, samplesD
 	case "Bash", "shell_open", "shell_send":
 		if reExfil.MatchString(cmdText) {
 			return Decision{
-				Action:   "deny",
+				Action:   boundaryAction,
 				RuleName: "builtin-deny-network-exfil",
-				Reason:   "unauthorized network exfiltration command is forbidden",
+				Reason:   "network exfiltration command requires authorization / is restricted",
 			}, true
 		}
-		if dec, blocked := checkShellPathSafety(cmdText, runDir, samplesDir); blocked {
+		if dec, blocked := checkShellPathSafety(cmdText, runDir, samplesDir, workDir, mode); blocked {
 			return dec, true
 		}
 	}
@@ -432,24 +508,38 @@ func checkMandatoryDeny(toolName string, input json.RawMessage, runDir, samplesD
 	return Decision{}, false
 }
 
-func checkShellPathSafety(cmdText, runDir, samplesDir string) (Decision, bool) {
+func checkShellPathSafety(cmdText, runDir, samplesDir, workDir, mode string) (Decision, bool) {
+	boundaryAction := "deny"
+	if mode == "full_auto" {
+		boundaryAction = "ask"
+	}
+
+	// Strip quoted strings so embedded '>' (e.g. python3 -c "if a > /b:") never false-triggers.
+	unquoted := stripShellQuotes(cmdText)
+
 	// Check explicit shell redirections / tee targets outside runDir.
-	for _, m := range reRedirect.FindAllStringSubmatch(cmdText, -1) {
+	for _, m := range reRedirect.FindAllStringSubmatch(unquoted, -1) {
 		if len(m) < 2 {
 			continue
 		}
 		target := strings.TrimSpace(m[1])
-		if target == "" || target == "/dev/null" || target == "/dev/stdout" || target == "/dev/stderr" {
+		if target == "" || target == "/dev/null" || target == "/dev/stdout" || target == "/dev/stderr" || strings.HasPrefix(target, "/dev/") {
 			continue
 		}
-		if strings.HasPrefix(target, "&") || strings.HasPrefix(target, "$") {
+		if strings.HasPrefix(target, "&") || strings.HasPrefix(target, "$") || strings.HasPrefix(target, "(") {
+			continue
+		}
+		if isTmpPath(target) {
 			continue
 		}
 		if runDir != "" && !isPathAllowed(target, runDir, "", true) {
+			if mode == "full_auto" && workDir != "" && isPathWithin(target, workDir) && !isSampleSubpath(target) {
+				continue
+			}
 			return Decision{
-				Action:   "deny",
+				Action:   boundaryAction,
 				RuleName: "builtin-deny-write-outside-rundir",
-				Reason:   "shell write target outside runDir is forbidden: " + target,
+				Reason:   "shell write target outside runDir: " + target,
 			}, true
 		}
 	}
@@ -462,6 +552,9 @@ func checkShellPathSafety(cmdText, runDir, samplesDir string) (Decision, bool) {
 			continue
 		}
 		if runDir == "" {
+			if mode == "full_auto" {
+				continue
+			}
 			return Decision{
 				Action:   "deny",
 				RuleName: "builtin-deny-path-traversal",
@@ -470,15 +563,21 @@ func checkShellPathSafety(cmdText, runDir, samplesDir string) (Decision, bool) {
 		}
 		isWriteCtx := isShellWriteContext(tokens, idx)
 		if isWriteCtx {
-			if !isPathAllowed(cleanTok, runDir, "", true) {
+			if !isPathAllowed(cleanTok, runDir, "", true) && !isTmpPath(cleanTok) {
+				if mode == "full_auto" && workDir != "" && isPathWithin(cleanTok, workDir) && !isSampleSubpath(cleanTok) {
+					continue
+				}
 				return Decision{
-					Action:   "deny",
+					Action:   boundaryAction,
 					RuleName: "builtin-deny-write-outside-rundir",
-					Reason:   "write traversal outside runDir is forbidden: " + cleanTok,
+					Reason:   "write traversal outside runDir: " + cleanTok,
 				}, true
 			}
 		} else {
-			if !isPathAllowed(cleanTok, runDir, samplesDir, false) {
+			if !isPathAllowed(cleanTok, runDir, samplesDir, false) && !isTmpPath(cleanTok) {
+				if mode == "full_auto" {
+					continue
+				}
 				return Decision{
 					Action:   "deny",
 					RuleName: "builtin-deny-path-traversal",
@@ -488,6 +587,44 @@ func checkShellPathSafety(cmdText, runDir, samplesDir string) (Decision, bool) {
 		}
 	}
 	return Decision{}, false
+}
+
+func stripShellQuotes(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			if !inSingle && !inDouble {
+				b.WriteByte(' ')
+			}
+			continue
+		}
+		if c == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		if c == '\'' && !inDouble {
+			inSingle = !inSingle
+			b.WriteByte(' ')
+			continue
+		}
+		if c == '"' && !inSingle {
+			inDouble = !inDouble
+			b.WriteByte(' ')
+			continue
+		}
+		if inSingle || inDouble {
+			b.WriteByte(' ')
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 func isShellWriteContext(tokens []string, idx int) bool {
@@ -643,10 +780,49 @@ func containsDotDotSegment(p string) bool {
 	return false
 }
 
+func normalizePlatformPath(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if runtime.GOOS == "windows" {
+		slash := strings.ReplaceAll(trimmed, "\\", "/")
+		if strings.HasPrefix(strings.ToLower(slash), "/mnt/") && len(slash) >= 7 && slash[6] == '/' {
+			drive := strings.ToUpper(string(slash[5]))
+			rest := strings.ReplaceAll(slash[7:], "/", `\`)
+			return drive + `:\` + rest
+		}
+	}
+	return trimmed
+}
+
+func isTmpPath(p string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"))
+	return norm == "/tmp" || strings.HasPrefix(norm, "/tmp/")
+}
+
+func isSampleSubpath(p string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"))
+	return strings.Contains(norm, "/samples/") || strings.HasPrefix(norm, "samples/") || strings.HasSuffix(norm, "/samples")
+}
+
+func isSameCleanPath(a, b string) bool {
+	aa, errA := filepath.Abs(normalizePlatformPath(a))
+	bb, errB := filepath.Abs(normalizePlatformPath(b))
+	if errA != nil {
+		aa = filepath.Clean(a)
+	}
+	if errB != nil {
+		bb = filepath.Clean(b)
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(aa, bb)
+	}
+	return aa == bb
+}
+
 func isPathAllowed(targetPath, runDir, samplesDir string, writeOnly bool) bool {
 	if targetPath == "" {
 		return true
 	}
+	targetPath = normalizePlatformPath(targetPath)
 	if runDir == "" {
 		// Without a runDir anchor, reject explicit traversal.
 		return !containsDotDotSegment(targetPath)
@@ -661,7 +837,7 @@ func isPathAllowed(targetPath, runDir, samplesDir string, writeOnly bool) bool {
 }
 
 func resolveAgainst(targetPath, baseDir string) string {
-	cleanTarget := filepath.Clean(targetPath)
+	cleanTarget := filepath.Clean(normalizePlatformPath(targetPath))
 	if filepath.IsAbs(cleanTarget) {
 		return cleanTarget
 	}
@@ -672,7 +848,7 @@ func isPathWithin(targetPath, rootDir string) bool {
 	if rootDir == "" {
 		return false
 	}
-	absRoot, err := filepath.Abs(rootDir)
+	absRoot, err := filepath.Abs(normalizePlatformPath(rootDir))
 	if err != nil {
 		absRoot = filepath.Clean(rootDir)
 	}
@@ -680,6 +856,10 @@ func isPathWithin(targetPath, rootDir string) bool {
 	absTarget, err := filepath.Abs(resolved)
 	if err != nil {
 		absTarget = resolved
+	}
+	if runtime.GOOS == "windows" {
+		absRoot = strings.ToLower(absRoot)
+		absTarget = strings.ToLower(absTarget)
 	}
 	rel, err := filepath.Rel(absRoot, absTarget)
 	if err != nil {
@@ -741,10 +921,17 @@ func extractCommandText(toolName string, input json.RawMessage) string {
 }
 
 func toolMatches(ruleTool, toolName string) bool {
-	if ruleTool == "" || ruleTool == "*" {
+	rt := strings.TrimSpace(ruleTool)
+	if rt == "" || rt == "*" {
 		return true
 	}
-	return strings.EqualFold(ruleTool, toolName)
+	for _, part := range strings.Split(rt, ",") {
+		p := strings.TrimSpace(part)
+		if p == "*" || strings.EqualFold(p, toolName) {
+			return true
+		}
+	}
+	return false
 }
 
 func patternMatches(r compiledRule, cmdText, rawInput string) bool {

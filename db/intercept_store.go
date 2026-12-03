@@ -71,7 +71,7 @@ func (d *DB) SeedBuiltinRules(ctx context.Context) error {
 	builtins := []InterceptRule{
 		{
 			Name:        "builtin_deny_sensitive_host_paths",
-			ToolName:    "*",
+			ToolName:    "Bash,Read,Write,Edit,shell_open,shell_send,compile_and_run",
 			Pattern:     `(?i)(/etc/passwd|/etc/shadow|/root/\.ssh|/etc/sudoers|C:[\\/]+Windows)`,
 			IsRegex:     true,
 			Action:      "deny",
@@ -81,19 +81,8 @@ func (d *DB) SeedBuiltinRules(ctx context.Context) error {
 			Description: "Deny reading or writing sensitive host OS paths outside the task run directory.",
 		},
 		{
-			Name:        "builtin_deny_path_traversal",
-			ToolName:    "*",
-			Pattern:     `(^|[\s"'=/\\])\.\.([/\\]|$)`,
-			IsRegex:     true,
-			Action:      "deny",
-			Priority:    15,
-			Enabled:     true,
-			Builtin:     true,
-			Description: "Deny parent-directory traversal outside runDir.",
-		},
-		{
 			Name:        "builtin_deny_network_exfil",
-			ToolName:    "*",
+			ToolName:    "Bash,shell_open,shell_send",
 			Pattern:     `(?i)(curl\s+.*(-d|--data|--upload-file|-F|-T)\b|\b(nc|ncat|netcat)\s+|wget\s+.*--post)`,
 			IsRegex:     true,
 			Action:      "deny",
@@ -101,6 +90,17 @@ func (d *DB) SeedBuiltinRules(ctx context.Context) error {
 			Enabled:     true,
 			Builtin:     true,
 			Description: "Deny unauthorized network exfiltration commands.",
+		},
+		{
+			Name:        "builtin_ask_destructive_commands",
+			ToolName:    "Bash,shell_open,shell_send",
+			Pattern:     `(?i)(\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\s+)+(/+|/\*|~/?|\$HOME)\b|\bmkfs(\.[a-z0-9]+)?\b|\bdd\s+.*\bof=/dev/|\b(shutdown|reboot|halt|poweroff)\b|\bformat\s+[a-z]:|\bRemove-Item\b.*-Recurse.*-Force)`,
+			IsRegex:     true,
+			Action:      "ask",
+			Priority:    30,
+			Enabled:     true,
+			Builtin:     true,
+			Description: "Require explicit approval before executing destructive system commands (even in full_auto mode).",
 		},
 		{
 			Name:        "builtin_ask_sample_outside_sandbox",
@@ -115,7 +115,7 @@ func (d *DB) SeedBuiltinRules(ctx context.Context) error {
 		},
 		{
 			Name:        "builtin_ask_global_package_install",
-			ToolName:    "*",
+			ToolName:    "Bash,shell_open,shell_send",
 			Pattern:     `(?i)(apt-get\s+install|apt\s+install|pip3?\s+install\s+.*(-g|--global|--system)|npm\s+install\s+.*-g\b)`,
 			IsRegex:     true,
 			Action:      "ask",
@@ -139,6 +139,10 @@ func (d *DB) SeedBuiltinRules(ctx context.Context) error {
 			return fmt.Errorf("seed builtin rule %q: %w", r.Name, err)
 		}
 	}
+	// Migrate legacy overly-broad rules so harmless ../samples/ or fact text is never false-blocked.
+	_, _ = d.Pool.Exec(ctx, `UPDATE intercept_rules SET enabled = false WHERE name = 'builtin_deny_path_traversal' AND builtin = true`)
+	_, _ = d.Pool.Exec(ctx, `UPDATE intercept_rules SET tool_name = 'Bash,Read,Write,Edit,shell_open,shell_send,compile_and_run' WHERE name = 'builtin_deny_sensitive_host_paths' AND tool_name = '*'`)
+	_, _ = d.Pool.Exec(ctx, `UPDATE intercept_rules SET tool_name = 'Bash,shell_open,shell_send' WHERE name IN ('builtin_deny_network_exfil','builtin_ask_global_package_install') AND tool_name = '*'`)
 	_, _ = d.Pool.Exec(ctx, `UPDATE intercept_rules SET tool_name = 'Bash' WHERE name = 'builtin_ask_sample_outside_sandbox' AND tool_name = '*'`)
 	return nil
 }
@@ -206,7 +210,7 @@ func (d *DB) DeleteInterceptRule(ctx context.Context, id int64) error {
 	return nil
 }
 
-const pendingColumns = `id, task_id, intent_id, worker, tool_name, tool_input, rule_name, reason, status, decided_by, created_at, decided_at`
+const pendingColumns = `id, COALESCE(task_id, 0), intent_id, worker, tool_name, tool_input, rule_name, reason, status, decided_by, created_at, decided_at`
 
 func scanPending(row pgx.Row) (InterceptPending, error) {
 	var p InterceptPending
@@ -223,13 +227,17 @@ func (d *DB) CreatePendingIntercept(ctx context.Context, p InterceptPending) (In
 		p.Status = "pending"
 	}
 	input := normalizeJSON(p.ToolInput, "{}")
+	var taskIDArg any
+	if p.TaskID > 0 {
+		taskIDArg = p.TaskID
+	}
 	const q = `
 		INSERT INTO intercept_pending (task_id, intent_id, worker, tool_name, tool_input, rule_name, reason, status, decided_by)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		RETURNING ` + pendingColumns
 
 	out, err := scanPending(d.Pool.QueryRow(ctx, q,
-		p.TaskID, p.IntentID, p.Worker, p.ToolName, input,
+		taskIDArg, p.IntentID, p.Worker, p.ToolName, input,
 		p.RuleName, p.Reason, p.Status, p.DecidedBy,
 	))
 	if err != nil {
@@ -256,6 +264,8 @@ func (d *DB) DecidePendingIntercept(ctx context.Context, id int64, status, decid
 }
 
 // ListPendingIntercepts returns pending approval requests filtered by optional taskID and status.
+// When taskID == 0 and status == "pending", returns global (task_id IS NULL) pending requests as well.
+// When taskID < 0, returns pending requests across all tasks.
 func (d *DB) ListPendingIntercepts(ctx context.Context, taskID int64, status string) ([]InterceptPending, error) {
 	conds := []string{}
 	args := []any{}
@@ -265,6 +275,8 @@ func (d *DB) ListPendingIntercepts(ctx context.Context, taskID int64, status str
 		conds = append(conds, fmt.Sprintf("task_id = $%d", idx))
 		args = append(args, taskID)
 		idx++
+	} else if taskID == 0 {
+		conds = append(conds, "task_id IS NULL")
 	}
 	if status != "" {
 		conds = append(conds, fmt.Sprintf("status = $%d", idx))

@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -32,8 +33,9 @@ type DepsReport struct {
 
 // CheckDependencies inspects runtime toolchain, WSL2, Docker sandbox, and images.
 func CheckDependencies(ctx context.Context, dbOK, llmOK bool, mcpConnectedCount, mcpTotalCount int) DepsReport {
-	env := InspectEnv(ctx)
+	env := InspectEnvCached(ctx)
 	distro, hasWSL := DetectWSLDistro(ctx)
+	dockerImgOK := env.DockerAvailable && hasDockerImageCached(ctx, "ubuntu:24.04")
 
 	items := []DepCheckItem{
 		{
@@ -127,8 +129,8 @@ func CheckDependencies(ctx context.Context, dbOK, llmOK bool, mcpConnectedCount,
 			Name:       "Sandbox Image (ubuntu:24.04)",
 			Category:   "sandbox",
 			Required:   false,
-			OK:         env.DockerAvailable && hasDockerImage(ctx, "ubuntu:24.04"),
-			Detail:     ternaryStr(env.DockerAvailable && hasDockerImage(ctx, "ubuntu:24.04"), "ubuntu:24.04 image cached", "ubuntu:24.04 not pulled yet"),
+			OK:         dockerImgOK,
+			Detail:     ternaryStr(dockerImgOK, "ubuntu:24.04 image cached", "ubuntu:24.04 not pulled yet"),
 			Repairable: env.DockerAvailable,
 			RepairHint: "docker pull ubuntu:24.04",
 		},
@@ -161,6 +163,12 @@ func CheckDependencies(ctx context.Context, dbOK, llmOK bool, mcpConnectedCount,
 
 // RepairDependency attempts safe automated installation/pull for a supported dependency ID.
 func RepairDependency(ctx context.Context, depID string) (string, error) {
+	defer func() {
+		InvalidateEnvCache()
+		imgCacheMu.Lock()
+		imgCacheAt = time.Time{}
+		imgCacheMu.Unlock()
+	}()
 	rctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 
@@ -200,6 +208,29 @@ func RepairDependency(ctx context.Context, depID string) (string, error) {
 	default:
 		return "", fmt.Errorf("dependency %q does not support automated repair", depID)
 	}
+}
+
+var (
+	imgCacheMu sync.Mutex
+	imgCacheOK bool
+	imgCacheAt time.Time
+)
+
+func hasDockerImageCached(ctx context.Context, img string) bool {
+	imgCacheMu.Lock()
+	if !imgCacheAt.IsZero() && time.Since(imgCacheAt) < 60*time.Second {
+		ok := imgCacheOK
+		imgCacheMu.Unlock()
+		return ok
+	}
+	imgCacheMu.Unlock()
+
+	ok := hasDockerImage(ctx, img)
+	imgCacheMu.Lock()
+	imgCacheOK = ok
+	imgCacheAt = time.Now()
+	imgCacheMu.Unlock()
+	return ok
 }
 
 func hasDockerImage(ctx context.Context, img string) bool {

@@ -330,7 +330,7 @@ func TestPermissionModesFullAutoBalancedStrict(t *testing.T) {
 		t.Fatalf("balanced: expected allow on ls -la, got %+v", d)
 	}
 
-	// Full Auto: ask triggers auto-allow, mandatory deny still denies!
+	// Full Auto: ask triggers auto-allow, high-risk commands & sensitive paths ask for user authorization!
 	ic.SetPermissionMode("full_auto")
 	if d := ic.Evaluate("Bash", json.RawMessage(`{"command":"./samples/bin"}`), runDir); d.Action != "allow" {
 		t.Fatalf("full_auto: expected allow on direct sample exec, got %+v", d)
@@ -338,8 +338,26 @@ func TestPermissionModesFullAutoBalancedStrict(t *testing.T) {
 	if d := ic.Evaluate("Bash", json.RawMessage(`{"command":"apt-get install -y gdb"}`), runDir); d.Action != "allow" {
 		t.Fatalf("full_auto: expected allow on apt-get install, got %+v", d)
 	}
-	if d := ic.Evaluate("Bash", json.RawMessage(`{"command":"cat /etc/passwd"}`), runDir); d.Action != "deny" {
-		t.Fatalf("full_auto: expected mandatory deny on /etc/passwd, got %+v", d)
+	if d := ic.Evaluate("Bash", json.RawMessage(`{"command":"rm -rf /"}`), runDir); d.Action != "ask" {
+		t.Fatalf("full_auto: expected ask on rm -rf /, got %+v", d)
+	}
+	if d := ic.Evaluate("Bash", json.RawMessage(`{"command":"cat /etc/passwd"}`), runDir); d.Action != "ask" {
+		t.Fatalf("full_auto: expected ask on /etc/passwd, got %+v", d)
+	}
+
+	// Harmless operations must never be false-blocked in any mode.
+	ic.SetPermissionMode("balanced")
+	if d := ic.Evaluate("record_fact", json.RawMessage(`{"summary":"imports C:\\Windows\\System32\\kernel32.dll"}`), runDir); d.Action != "allow" {
+		t.Fatalf("expected allow on record_fact mentioning Windows path, got %+v", d)
+	}
+	if d := ic.Evaluate("Bash", json.RawMessage(`{"command":"python3 -c \"if a > /foo: print(1)\""}`), runDir); d.Action != "allow" {
+		t.Fatalf("expected allow on quoted '>' in python command, got %+v", d)
+	}
+	if d := ic.Evaluate("Bash", json.RawMessage(`{"command":"echo ok > /tmp/rebench_test.txt"}`), runDir); d.Action != "allow" {
+		t.Fatalf("expected allow on /tmp redirect, got %+v", d)
+	}
+	if d := ic.Evaluate("Bash", json.RawMessage(`{"command":"rm -rf /"}`), runDir); d.Action != "ask" {
+		t.Fatalf("balanced: expected ask on rm -rf /, got %+v", d)
 	}
 
 	// Strict: Bash/Write require approval unless matched by explicit DB allow rule; Read passes.

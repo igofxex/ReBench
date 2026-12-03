@@ -25,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { getHealth, getSystemDeps, listLLMProfiles } from "@/lib/api";
+import { getCached, isPageVisible, setCached } from "@/lib/cache";
 import { useI18n, type TranslationKey } from "@/lib/i18n";
 import { useTheme } from "@/lib/theme";
 import type { DepsReport, HealthResponse, LLMProfile } from "@/lib/types";
@@ -102,20 +103,23 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
 
-  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [health, setHealth] = useState<HealthResponse | null>(() => getCached<HealthResponse>("shell_health", 30_000)?.data ?? null);
   const [healthError, setHealthError] = useState<string | null>(null);
-  const [activeLLM, setActiveLLM] = useState<LLMProfile | null>(null);
-  const [depsReport, setDepsReport] = useState<DepsReport | null>(null);
+  const [activeLLM, setActiveLLM] = useState<LLMProfile | null>(() => getCached<LLMProfile | null>("shell_llm", 30_000)?.data ?? null);
+  const [depsReport, setDepsReport] = useState<DepsReport | null>(() => getCached<DepsReport>("shell_deps", 60_000)?.data ?? null);
 
-  const refreshStatus = useCallback(async () => {
+  const refreshStatus = useCallback(async (force = true) => {
+    if (!force && !isPageVisible()) return;
+    const cachedDeps = !force ? getCached<DepsReport>("shell_deps", 60_000) : null;
     const [hRes, llmRes, depsRes] = await Promise.allSettled([
       getHealth(),
       listLLMProfiles(),
-      getSystemDeps(),
+      cachedDeps?.fresh ? Promise.resolve(cachedDeps.data) : getSystemDeps(),
     ]);
 
     if (hRes.status === "fulfilled") {
       setHealth(hRes.value);
+      setCached("shell_health", hRes.value);
       setHealthError(null);
     } else {
       setHealth(null);
@@ -126,18 +130,25 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       const { profiles, active_id } = llmRes.value;
       const active = profiles.find((p) => p.is_active || p.id === active_id) ?? null;
       setActiveLLM(active);
+      setCached("shell_llm", active);
     }
 
     if (depsRes.status === "fulfilled") {
       setDepsReport(depsRes.value);
+      setCached("shell_deps", depsRes.value);
     }
   }, []);
 
   useEffect(() => {
-    void refreshStatus();
+    const cachedHealth = getCached<HealthResponse>("shell_health", 15_000);
+    if (!cachedHealth?.fresh) {
+      void refreshStatus(false);
+    }
     const timer = window.setInterval(() => {
-      void refreshStatus();
-    }, 15000);
+      if (isPageVisible()) {
+        void refreshStatus(false);
+      }
+    }, 30000);
     return () => window.clearInterval(timer);
   }, [refreshStatus]);
 

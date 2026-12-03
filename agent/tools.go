@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,6 +51,7 @@ type ToolContext struct {
 	TaskID     int64
 	IntentID   int64
 	Worker     string
+	WorkDir    string
 	RunDir     string
 	SamplesDir string
 	Callbacks  EngineCallbacks
@@ -584,8 +586,39 @@ func (tc *ToolContext) shellCloseTool() RegisteredTool {
 	}
 }
 
+type guardApprovedCtxKey struct{}
+
+func withGuardApproved(ctx context.Context) context.Context {
+	return context.WithValue(ctx, guardApprovedCtxKey{}, true)
+}
+
+func isGuardApproved(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(guardApprovedCtxKey{}).(bool)
+	return v
+}
+
+func normalizeToolPath(target string) string {
+	trimmed := strings.TrimSpace(target)
+	if runtime.GOOS == "windows" {
+		slash := strings.ReplaceAll(trimmed, "\\", "/")
+		if strings.HasPrefix(strings.ToLower(slash), "/mnt/") && len(slash) >= 7 && slash[6] == '/' {
+			drive := strings.ToUpper(string(slash[5]))
+			rest := strings.ReplaceAll(slash[7:], "/", `\`)
+			return drive + `:\` + rest
+		}
+	}
+	return trimmed
+}
+
 func (tc *ToolContext) resolveSafePath(target string, allowSamples bool) (string, error) {
-	target = strings.TrimSpace(target)
+	return tc.resolveSafePathWithCtx(context.Background(), target, allowSamples)
+}
+
+func (tc *ToolContext) resolveSafePathWithCtx(ctx context.Context, target string, allowSamples bool) (string, error) {
+	target = normalizeToolPath(target)
 	if target == "" {
 		return "", fmt.Errorf("path is required")
 	}
@@ -606,6 +639,26 @@ func (tc *ToolContext) resolveSafePath(target string, allowSamples bool) (string
 	if allowSamples && tc.SamplesDir != "" {
 		absSamples, err := filepath.Abs(tc.SamplesDir)
 		if err == nil && pathWithinRoot(candidate, absSamples) {
+			return candidate, nil
+		}
+	}
+	// Commander / MainAgent / Planner can read across the workbench WorkDir (all tasks/samples/artifacts).
+	if allowSamples && tc.WorkDir != "" && (tc.Worker == "claudecode" || tc.Worker == "mainagent" || tc.Worker == "planner") {
+		absWork, err := filepath.Abs(tc.WorkDir)
+		if err == nil && pathWithinRoot(candidate, absWork) {
+			return candidate, nil
+		}
+	}
+	// If Guard.PreToolUse explicitly evaluated and approved/allowed this call (e.g. full_auto or user approval), honor it.
+	if isGuardApproved(ctx) && tc.Guard != nil {
+		if ic := tc.Guard.Interceptor(); ic != nil {
+			if ic.GetPermissionMode() == "full_auto" {
+				return candidate, nil
+			}
+		}
+		// Even in balanced/strict, allow /tmp or explicit user-approved paths when allowSamples is true
+		slashCand := strings.ToLower(filepath.ToSlash(candidate))
+		if strings.HasPrefix(slashCand, "/tmp/") || slashCand == "/tmp" {
 			return candidate, nil
 		}
 	}
@@ -660,7 +713,7 @@ func (tc *ToolContext) readFileTool() RegisteredTool {
 			}, "path"),
 		},
 		ExploreOnly: false,
-		Handler: func(_ context.Context, input json.RawMessage) (string, error) {
+		Handler: func(ctx context.Context, input json.RawMessage) (string, error) {
 			var req struct {
 				Path     string `json:"path"`
 				FilePath string `json:"file_path"`
@@ -674,7 +727,7 @@ func (tc *ToolContext) readFileTool() RegisteredTool {
 			if p == "" {
 				p = req.FilePath
 			}
-			resolved, err := tc.resolveSafePath(p, true)
+			resolved, err := tc.resolveSafePathWithCtx(ctx, p, true)
 			if err != nil {
 				return "", err
 			}
@@ -723,7 +776,7 @@ func (tc *ToolContext) writeFileTool() RegisteredTool {
 			}, "path", "content"),
 		},
 		ExploreOnly: false,
-		Handler: func(_ context.Context, input json.RawMessage) (string, error) {
+		Handler: func(ctx context.Context, input json.RawMessage) (string, error) {
 			var req struct {
 				Path     string `json:"path"`
 				FilePath string `json:"file_path"`
@@ -736,7 +789,7 @@ func (tc *ToolContext) writeFileTool() RegisteredTool {
 			if p == "" {
 				p = req.FilePath
 			}
-			resolved, err := tc.resolveSafePath(p, false)
+			resolved, err := tc.resolveSafePathWithCtx(ctx, p, false)
 			if err != nil {
 				return "", err
 			}
@@ -768,7 +821,7 @@ func (tc *ToolContext) editFileTool() RegisteredTool {
 			}, "path", "old_string", "new_string"),
 		},
 		ExploreOnly: false,
-		Handler: func(_ context.Context, input json.RawMessage) (string, error) {
+		Handler: func(ctx context.Context, input json.RawMessage) (string, error) {
 			var req struct {
 				Path       string `json:"path"`
 				FilePath   string `json:"file_path"`
@@ -796,7 +849,7 @@ func (tc *ToolContext) editFileTool() RegisteredTool {
 			if oldStr == "" {
 				return "", fmt.Errorf("old_string is required")
 			}
-			resolved, err := tc.resolveSafePath(p, false)
+			resolved, err := tc.resolveSafePathWithCtx(ctx, p, false)
 			if err != nil {
 				return "", err
 			}
@@ -1019,7 +1072,7 @@ func (tc *ToolContext) disassembleSliceTool() RegisteredTool {
 			if targetPath == "" {
 				return "", fmt.Errorf("sample_path is required (no sample registered on task)")
 			}
-			resolved, err := tc.resolveSafePath(targetPath, true)
+			resolved, err := tc.resolveSafePathWithCtx(ctx, targetPath, true)
 			if err != nil {
 				return "", err
 			}

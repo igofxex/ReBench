@@ -43,6 +43,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, message string, emit
 	taskDir := ensureTaskDir(m.cfg.WorkDir, taskID)
 	samplesDir := ensureSamplesDir(m.cfg.WorkDir, taskID)
 	configureGuardSamplesDir(m.cfg.Guard, samplesDir)
+	configureGuardWorkDir(m.cfg.Guard, m.cfg.WorkDir)
 
 	ov, err := m.cfg.DB.GraphOverview(ctx, taskID)
 	if err != nil {
@@ -56,6 +57,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, message string, emit
 		UseDocker:  m.cfg.UseDocker,
 		TaskID:     taskID,
 		Worker:     "mainagent",
+		WorkDir:    m.cfg.WorkDir,
 		RunDir:     taskDir,
 		SamplesDir: samplesDir,
 		Callbacks:  m.cb,
@@ -77,12 +79,14 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, message string, emit
 	}
 
 	maxTurns := m.cfg.MaxTurns
-	if maxTurns <= 0 || maxTurns > 6 {
-		maxTurns = 6
+	if maxTurns <= 0 {
+		maxTurns = 30
+	} else if maxTurns > 30 {
+		maxTurns = 30
 	}
 	runTimeout := m.cfg.RunTimeout
-	if runTimeout <= 0 || runTimeout > 60*time.Second {
-		runTimeout = 60 * time.Second
+	if runTimeout <= 0 || runTimeout > 180*time.Second {
+		runTimeout = 180 * time.Second
 	}
 
 	mcpTools, mcpCleanup := AcquireMCPTools(ctx, m.cfg.MCP)
@@ -90,18 +94,20 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, message string, emit
 	allTools := append(BuildMainAgentTools(tc), mcpTools...)
 
 	res, runErr := RunLoop(ctx, RunOptions{
-		TaskID:     taskID,
-		Worker:     "mainagent",
-		RunDir:     taskDir,
-		Model:      m.cfg.Model,
-		System:     sysPrompt,
-		UserPrompt: userPrompt,
-		MaxTurns:   maxTurns,
-		RunTimeout: runTimeout,
-		Provider:   m.cfg.Provider,
-		Tools:      allTools,
-		Guard:      m.cfg.Guard,
-		Emit:       wrappedEmit,
+		TaskID:      taskID,
+		Worker:      "mainagent",
+		RunDir:      taskDir,
+		Model:       m.cfg.Model,
+		System:      sysPrompt,
+		UserPrompt:  userPrompt,
+		MaxTurns:    maxTurns,
+		RunTimeout:  runTimeout,
+		Provider:    m.cfg.Provider,
+		Tools:       allTools,
+		Guard:       m.cfg.Guard,
+		Emit:        wrappedEmit,
+		OnStream:    m.cb.OnStream,
+		RecordUsage: m.cb.RecordUsage,
 	})
 	return res.FinalText, runErr
 }

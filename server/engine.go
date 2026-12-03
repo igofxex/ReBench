@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -435,7 +436,7 @@ func (e *Engine) Chat(ctx context.Context, taskID int64, message string) (string
 		return "", err
 	}
 	// Detach from fragile HTTP request context so tab navigation does not cancel in-flight reasoning.
-	chatCtx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+	chatCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	e.EmitActivity(chatCtx, db.Activity{
@@ -446,6 +447,21 @@ func (e *Engine) Chat(ctx context.Context, taskID int64, message string) (string
 		Detail:   message,
 		Metadata: []byte(`{"role":"user"}`),
 	})
+
+	if e.Broadcaster != nil {
+		e.Broadcaster.StartLiveChat(taskID, "mainagent")
+	}
+	defer func() {
+		if e.Broadcaster != nil {
+			e.Broadcaster.FinishLiveChat(taskID, "mainagent")
+			e.Broadcaster.PublishStream(taskID, agent.StreamProgress{
+				TaskID: taskID,
+				Worker: "mainagent",
+				Kind:   "done",
+			})
+		}
+	}()
+
 	cfg := e.configForTask(task)
 	ma := agent.NewMainAgent(cfg, e.callbacksForTask(taskID))
 	emit := func(a db.Activity) {
@@ -510,7 +526,7 @@ func (e *Engine) ChatClaudeCode(ctx context.Context, taskID int64, message strin
 	}
 
 	// Detach from HTTP request cancellation so page switching or transient network drops never kill an active reply.
-	chatCtx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
+	chatCtx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
 
 	if taskID > 0 {
@@ -527,6 +543,10 @@ func (e *Engine) ChatClaudeCode(ctx context.Context, taskID int64, message strin
 	e.addCCBusy(taskID, 1)
 	defer e.addCCBusy(taskID, -1)
 
+	if e.Broadcaster != nil {
+		e.Broadcaster.StartLiveChat(taskID, "claudecode")
+	}
+
 	cfg := e.configForTask(task)
 	cfg.Provider = agent.NewClaudeCodeProvider(e.DB, e.Cfg.Provider)
 	cc := agent.NewClaudeCodeAgent(cfg, e.callbacksForTask(taskID))
@@ -542,6 +562,26 @@ func (e *Engine) ChatClaudeCode(ctx context.Context, taskID int64, message strin
 	}
 
 	reply, runErr := cc.Chat(chatCtx, taskID, history, message, emit)
+
+	var traceMeta json.RawMessage
+	if e.Broadcaster != nil {
+		if snap := e.Broadcaster.FinishLiveChat(taskID, "claudecode"); snap != nil {
+			if b, mErr := json.Marshal(map[string]any{
+				"turns":      snap.Turn,
+				"thinking":   snap.Thinking,
+				"tools":      snap.Tools,
+				"elapsed_ms": snap.UpdatedAt - snap.StartedAt,
+			}); mErr == nil {
+				traceMeta = b
+			}
+		}
+		e.Broadcaster.PublishStream(taskID, agent.StreamProgress{
+			TaskID: taskID,
+			Worker: "claudecode",
+			Kind:   "done",
+		})
+	}
+
 	finalReply := strings.TrimSpace(reply)
 	if runErr != nil {
 		if finalReply != "" {
@@ -549,7 +589,7 @@ func (e *Engine) ChatClaudeCode(ctx context.Context, taskID int64, message strin
 		} else {
 			finalReply = "⚠️ Claude Code 执行失败：" + runErr.Error()
 		}
-		if _, pErr := e.DB.AppendCommanderMessage(context.Background(), taskPtr, "assistant", "claudecode", finalReply, nil); pErr != nil {
+		if _, pErr := e.DB.AppendCommanderMessage(context.Background(), taskPtr, "assistant", "claudecode", finalReply, traceMeta); pErr != nil {
 			log.Printf("[claudecode] failed to persist error notice (task=%d): %v", taskID, pErr)
 		}
 		return finalReply, runErr
@@ -557,7 +597,7 @@ func (e *Engine) ChatClaudeCode(ctx context.Context, taskID int64, message strin
 	if finalReply == "" {
 		finalReply = "（已完成指令处理，请查看上方工具执行轨迹或工作台状态更新。）"
 	}
-	if _, err := e.DB.AppendCommanderMessage(context.Background(), taskPtr, "assistant", "claudecode", finalReply, nil); err != nil {
+	if _, err := e.DB.AppendCommanderMessage(context.Background(), taskPtr, "assistant", "claudecode", finalReply, traceMeta); err != nil {
 		log.Printf("[claudecode] failed to persist assistant reply (task=%d): %v", taskID, err)
 	}
 	if taskID > 0 {
@@ -574,12 +614,14 @@ func (e *Engine) CreateDispatchedTask(ctx context.Context, spec agent.NewTaskSpe
 		return 0, fmt.Errorf("title and goal are required")
 	}
 
-	maxWorkers, maxTurns, runTimeoutSec := 3, 25, 180
+	maxWorkers, maxTurns, runTimeoutSec := 3, 200, 900
 	if st, err := e.DB.GetAppSettings(ctx); err == nil {
 		if st.MaxWorkers > 0 {
 			maxWorkers = st.MaxWorkers
 		}
-		if st.MaxTurns > 0 {
+		if st.UnlimitedTurns {
+			maxTurns = 0
+		} else if st.MaxTurns > 0 {
 			maxTurns = st.MaxTurns
 		}
 		if st.RunTimeoutSec > 0 {
@@ -702,6 +744,53 @@ func (e *Engine) callbacksForTask(taskID int64) agent.EngineCallbacks {
 				_ = e.ResumeTask(context.Background(), taskID)
 			}
 		},
+		OnStream: func(ev agent.StreamProgress) {
+			if e.Broadcaster != nil {
+				e.Broadcaster.PublishStream(taskID, ev)
+			}
+		},
+		RecordUsage: func(entry agent.UsageEntry) {
+			if e.DB == nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+
+			model := strings.TrimSpace(entry.Model)
+			provider := strings.TrimSpace(entry.Provider)
+			if entry.Worker == "claudecode" {
+				ccp := agent.NewClaudeCodeProvider(e.DB, e.Cfg.Provider)
+				_, m, _, _ := ccp.ResolveEndpoint(ctx)
+				if m != "" {
+					model = m
+				}
+				if provider == "" {
+					provider = "anthropic"
+				}
+			} else if p, err := e.DB.GetActiveLLMProfile(ctx); err == nil && p != nil {
+				if model == "" {
+					model = p.Model
+				}
+				if provider == "" {
+					provider = p.Provider
+				}
+			}
+
+			var tidPtr *int64
+			if entry.TaskID > 0 {
+				v := entry.TaskID
+				tidPtr = &v
+			}
+			_ = e.DB.RecordTokenUsage(ctx, db.TokenUsageRecord{
+				TaskID:          tidPtr,
+				Worker:          entry.Worker,
+				Model:           model,
+				Provider:        provider,
+				CacheHitTokens:  int64(entry.CacheHitTokens),
+				CacheMissTokens: int64(entry.CacheMissTokens),
+				OutputTokens:    int64(entry.OutputTokens),
+			})
+		},
 	}
 }
 
@@ -716,6 +805,25 @@ func (e *Engine) configForTask(task *db.Task) agent.AgentConfig {
 		}
 		if task.RunTimeoutSec > 0 {
 			cfg.RunTimeout = time.Duration(task.RunTimeoutSec) * time.Second
+		}
+	}
+	if e.DB != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		st, err := e.DB.GetAppSettings(ctx)
+		cancel()
+		if err == nil {
+			if st.UnlimitedTurns {
+				cfg.UnlimitedTurns = true
+				cfg.MaxTurns = 0
+			} else if st.MaxTurns > cfg.MaxTurns {
+				cfg.MaxTurns = st.MaxTurns
+			}
+			if st.RunTimeoutSec > 0 {
+				stDur := time.Duration(st.RunTimeoutSec) * time.Second
+				if stDur > cfg.RunTimeout {
+					cfg.RunTimeout = stDur
+				}
+			}
 		}
 	}
 	return cfg

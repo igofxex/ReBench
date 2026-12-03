@@ -3,49 +3,70 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
+  Check,
   CheckCircle2,
   ExternalLink,
   Layers,
   Loader2,
   RefreshCw,
   Send,
+  ShieldAlert,
   Sparkles,
   Trash2,
+  X,
   XCircle,
 } from "lucide-react";
 import {
   clearClaudeCodeMessages,
+  decideInterceptPending,
   getClaudeCodeStatus,
   getClaudeCodeThread,
   getTaskGraph,
+  listGlobalInterceptPending,
+  listInterceptPending,
   listTasks,
   sendClaudeCodeChat,
   testClaudeCodeConnection,
 } from "@/lib/api";
-import { extractNodeText, formatTime } from "@/lib/format";
+import { getCached, isPageVisible, setCached } from "@/lib/cache";
+import { extractNodeText, formatJson, formatTime } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import type {
+  ChatTurnTrace,
   ClaudeCodeStatus,
   CommanderMessage,
   GraphOverview,
+  InterceptPending,
+  LiveChatSnapshot,
+  StreamProgress,
   Task,
   TestClaudeCodeResult,
 } from "@/lib/types";
+import { applyStreamProgress, CompletedTraceDisclosure, LiveAgentTraceCard } from "./live-agent-trace";
 import { Markdown } from "./markdown";
 import { StatusBadge } from "./status-badge";
 
 export function CommanderStudio() {
   const { t } = useI18n();
 
-  const [status, setStatus] = useState<ClaudeCodeStatus | null>(null);
-  const [tasks, setTasks] = useState<Task[]>([]);
+  const [status, setStatus] = useState<ClaudeCodeStatus | null>(
+    () => getCached<ClaudeCodeStatus>("cc_status", 30_000)?.data ?? null,
+  );
+  const [tasks, setTasks] = useState<Task[]>(
+    () => getCached<Task[]>("dash_tasks", 15_000)?.data ?? [],
+  );
   const [selectedTaskId, setSelectedTaskId] = useState<number>(0);
   const [boundGraph, setBoundGraph] = useState<GraphOverview | null>(null);
 
-  const [messages, setMessages] = useState<CommanderMessage[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [messages, setMessages] = useState<CommanderMessage[]>(
+    () => getCached<CommanderMessage[]>("cc_msgs_0", 15_000)?.data ?? [],
+  );
+  const [loading, setLoading] = useState(() => !getCached<CommanderMessage[]>("cc_msgs_0", 15_000));
   const [sending, setSending] = useState(false);
   const [serverBusy, setServerBusy] = useState(false);
+  const [liveTrace, setLiveTrace] = useState<LiveChatSnapshot | null>(null);
+  const [pendingApprovals, setPendingApprovals] = useState<InterceptPending[]>([]);
+  const [decidingId, setDecidingId] = useState<number | null>(null);
   const [input, setInput] = useState("");
   const [error, setError] = useState<string | null>(null);
 
@@ -54,14 +75,35 @@ export function CommanderStudio() {
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
+  const refreshPendingApprovals = useCallback(async (tid: number) => {
+    try {
+      const items = tid > 0 ? await listInterceptPending(tid) : await listGlobalInterceptPending(0, "pending");
+      setPendingApprovals(items.filter((x) => x.status === "pending"));
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const loadHeaderAndTasks = useCallback(async () => {
     const [stRes, tRes] = await Promise.allSettled([getClaudeCodeStatus(), listTasks()]);
-    if (stRes.status === "fulfilled") setStatus(stRes.value);
-    if (tRes.status === "fulfilled") setTasks(tRes.value);
+    if (stRes.status === "fulfilled") {
+      setStatus(stRes.value);
+      setCached("cc_status", stRes.value);
+    }
+    if (tRes.status === "fulfilled") {
+      setTasks(tRes.value);
+      setCached("dash_tasks", tRes.value);
+    }
   }, []);
 
   const loadScopeData = useCallback(async (tid: number) => {
-    setLoading(true);
+    const cachedMsgs = getCached<CommanderMessage[]>(`cc_msgs_${tid}`, 15_000);
+    if (cachedMsgs) {
+      setMessages(cachedMsgs.data);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     setError(null);
     try {
       const [thread, graph] = await Promise.all([
@@ -69,14 +111,17 @@ export function CommanderStudio() {
         tid > 0 ? getTaskGraph(tid).catch(() => null) : Promise.resolve(null),
       ]);
       setMessages(thread.messages);
+      setCached(`cc_msgs_${tid}`, thread.messages);
       setServerBusy(thread.busy);
+      setLiveTrace(thread.live?.busy ? thread.live : null);
       setBoundGraph(graph);
+      await refreshPendingApprovals(tid);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load Claude Code session");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [refreshPendingApprovals]);
 
   useEffect(() => {
     void loadHeaderAndTasks();
@@ -86,28 +131,123 @@ export function CommanderStudio() {
     void loadScopeData(selectedTaskId);
   }, [selectedTaskId, loadScopeData]);
 
-  // Auto-poll whenever an in-flight Claude Code turn is running in background (e.g. navigated from task workbench).
+  // Real-time SSE stream for thinking, tool calls, partial text, and intercept approval requests
   useEffect(() => {
-    if (!serverBusy && !sending) return;
-    const timer = window.setInterval(() => {
-      getClaudeCodeThread(selectedTaskId)
-        .then((thread) => {
-          if (thread.messages.length >= messages.length) {
-            setMessages(thread.messages);
+    let cancelled = false;
+    let es: EventSource | null = null;
+    let reconnectTimer: number | null = null;
+
+    const connect = () => {
+      if (cancelled) return;
+      if (es) es.close();
+      const url = `/api/claude-code/stream${selectedTaskId > 0 ? `?task_id=${selectedTaskId}` : ""}`;
+      es = new EventSource(url);
+
+      es.addEventListener("snapshot", (evt) => {
+        if (cancelled) return;
+        try {
+          const snap = JSON.parse((evt as MessageEvent).data) as LiveChatSnapshot;
+          if (snap?.busy) {
+            setLiveTrace(snap);
+            setServerBusy(true);
           }
-          setServerBusy(thread.busy);
-        })
-        .catch(() => {});
-    }, 1500);
+        } catch {
+          // ignore
+        }
+      });
+
+      es.addEventListener("live_delta", (evt) => {
+        if (cancelled) return;
+        try {
+          const ev = JSON.parse((evt as MessageEvent).data) as StreamProgress;
+          if (!ev || !ev.kind) return;
+          if (ev.kind === "intercept_request") {
+            void refreshPendingApprovals(selectedTaskId);
+            return;
+          }
+          if (ev.worker === "claudecode") {
+            setLiveTrace((prev) => applyStreamProgress(prev, ev));
+            if (ev.kind === "done" || ev.kind === "error") {
+              setServerBusy(false);
+              void getClaudeCodeThread(selectedTaskId)
+                .then((t) => {
+                  setMessages(t.messages);
+                  setCached(`cc_msgs_${selectedTaskId}`, t.messages);
+                })
+                .catch(() => {});
+            } else {
+              setServerBusy(true);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      });
+
+      es.onerror = () => {
+        if (cancelled) return;
+        if (es && es.readyState === EventSource.CLOSED) {
+          es.close();
+          if (reconnectTimer === null) {
+            reconnectTimer = window.setTimeout(() => {
+              reconnectTimer = null;
+              connect();
+            }, 2500);
+          }
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      cancelled = true;
+      if (es) es.close();
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+    };
+  }, [selectedTaskId, refreshPendingApprovals]);
+
+  // Fallback poll while busy or awaiting approval
+  useEffect(() => {
+    if (!serverBusy && !sending && pendingApprovals.length === 0) return;
+    const timer = window.setInterval(() => {
+      if (!isPageVisible()) return;
+      void refreshPendingApprovals(selectedTaskId);
+      if (serverBusy || sending) {
+        getClaudeCodeThread(selectedTaskId)
+          .then((thread) => {
+            if (thread.messages.length >= messages.length) {
+              setMessages(thread.messages);
+              setCached(`cc_msgs_${selectedTaskId}`, thread.messages);
+            }
+            setServerBusy(thread.busy);
+            if (!thread.busy) {
+              setLiveTrace(null);
+            }
+          })
+          .catch(() => {});
+      }
+    }, 3000);
     return () => window.clearInterval(timer);
-  }, [serverBusy, sending, selectedTaskId, messages.length]);
+  }, [serverBusy, sending, pendingApprovals.length, selectedTaskId, messages.length, refreshPendingApprovals]);
 
   useEffect(() => {
     const el = scrollRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messages.length]);
+  }, [messages.length, liveTrace?.thinking?.length, liveTrace?.text?.length, liveTrace?.tools?.length, liveTrace?.busy]);
+
+  const handleDecideApproval = async (pendingId: number, action: "approve" | "deny") => {
+    setDecidingId(pendingId);
+    try {
+      await decideInterceptPending(pendingId, action, "operator");
+      await refreshPendingApprovals(selectedTaskId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to decide approval");
+    } finally {
+      setDecidingId(null);
+    }
+  };
 
   const handleSend = async (rawText: string) => {
     const trimmed = rawText.trim();
@@ -125,11 +265,24 @@ export function CommanderStudio() {
     };
     setMessages((prev) => [...prev, optimistic]);
     setInput("");
+    setLiveTrace({
+      task_id: selectedTaskId,
+      worker: "claudecode",
+      busy: true,
+      turn: 1,
+      phase: "thinking",
+      thinking: "",
+      text: "",
+      tools: [],
+      started_at: Date.now(),
+      updated_at: Date.now(),
+    });
 
     try {
       const res = await sendClaudeCodeChat(trimmed, selectedTaskId);
       if (res.messages && res.messages.length > 0) {
         setMessages(res.messages);
+        setCached(`cc_msgs_${selectedTaskId}`, res.messages);
       } else {
         setMessages((prev) => [
           ...prev,
@@ -153,6 +306,7 @@ export function CommanderStudio() {
       setInput(trimmed);
     } finally {
       setSending(false);
+      setLiveTrace(null);
     }
   };
 
@@ -400,64 +554,116 @@ export function CommanderStudio() {
           </div>
 
           <div ref={scrollRef} className="flex-1 overflow-y-auto p-4 space-y-3 bg-background/50">
-            {loading ? (
+            {loading && messages.length === 0 ? (
               <div className="flex h-full items-center justify-center py-12 font-mono text-xs text-muted-foreground">
                 <Loader2 className="mr-2 h-4 w-4 animate-spin text-primary" />
                 {t("common.loading")}
               </div>
-            ) : messages.length === 0 ? (
+            ) : messages.length === 0 && !liveTrace?.busy ? (
               <div className="flex h-full flex-col items-center justify-center py-14 text-center space-y-2">
                 <Sparkles className="h-7 w-7 text-primary/60" />
                 <p className="text-xs text-muted-foreground max-w-md">{t("cc.placeholder")}</p>
               </div>
             ) : (
-              messages.map((m) => {
-                const taskLinks = m.role === "assistant" ? extractTaskIds(m.content) : [];
-                return (
-                  <div
-                    key={m.id}
-                    className={`rb-enter rounded-xl border p-3.5 text-xs leading-relaxed ${
-                      m.role === "user"
-                        ? "ml-10 border-teal-500/35 bg-teal-50/75 text-foreground dark:bg-teal-500/15"
-                        : "mr-6 border-border bg-card text-foreground shadow-2xs"
-                    }`}
-                  >
-                    <div className="mb-1.5 flex items-center justify-between font-mono text-[10px] text-muted-foreground">
-                      <span
-                        className={
-                          m.role === "user"
-                            ? "font-semibold text-teal-700 dark:text-teal-300"
-                            : "font-semibold text-emerald-700 dark:text-emerald-300"
-                        }
-                      >
-                        {m.role === "user" ? t("wb.right.operator") : t("cc.agentTag")}
-                      </span>
-                      <span>{formatTime(m.created_at)}</span>
+              <>
+                {messages.map((m) => {
+                  const taskLinks = m.role === "assistant" ? extractTaskIds(m.content) : [];
+                  const trace = m.metadata as ChatTurnTrace | undefined;
+                  return (
+                    <div
+                      key={m.id}
+                      className={`rb-enter rounded-xl border p-3.5 text-xs leading-relaxed ${
+                        m.role === "user"
+                          ? "ml-10 border-teal-500/35 bg-teal-50/75 text-foreground dark:bg-teal-500/15"
+                          : "mr-6 border-border bg-card text-foreground shadow-2xs"
+                      }`}
+                    >
+                      <div className="mb-1.5 flex items-center justify-between font-mono text-[10px] text-muted-foreground">
+                        <span
+                          className={
+                            m.role === "user"
+                              ? "font-semibold text-teal-700 dark:text-teal-300"
+                              : "font-semibold text-emerald-700 dark:text-emerald-300"
+                          }
+                        >
+                          {m.role === "user" ? t("wb.right.operator") : t("cc.agentTag")}
+                        </span>
+                        <span>{formatTime(m.created_at)}</span>
+                      </div>
+                      {m.role === "assistant" ? (
+                        <>
+                          {trace && <CompletedTraceDisclosure trace={trace} />}
+                          <Markdown text={m.content} compact />
+                          {taskLinks.length > 0 && (
+                            <div className="mt-2.5 flex flex-wrap gap-2 border-t border-border/70 pt-2">
+                              {taskLinks.map((tid) => (
+                                <Link
+                                  key={tid}
+                                  href={`/tasks/detail?id=${tid}`}
+                                  className="inline-flex items-center gap-1 rounded-md border border-teal-500/40 bg-teal-50 px-2.5 py-1 font-mono text-[11px] font-medium text-teal-800 hover:bg-teal-100 dark:bg-teal-500/15 dark:text-teal-200"
+                                >
+                                  <ExternalLink className="h-3 w-3" />
+                                  打开派发任务 #{tid}
+                                </Link>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{m.content}</div>
+                      )}
                     </div>
-                    {m.role === "assistant" ? (
-                      <>
-                        <Markdown text={m.content} compact />
-                        {taskLinks.length > 0 && (
-                          <div className="mt-2.5 flex flex-wrap gap-2 border-t border-border/70 pt-2">
-                            {taskLinks.map((tid) => (
-                              <Link
-                                key={tid}
-                                href={`/tasks/detail?id=${tid}`}
-                                className="inline-flex items-center gap-1 rounded-md border border-teal-500/40 bg-teal-50 px-2.5 py-1 font-mono text-[11px] font-medium text-teal-800 hover:bg-teal-100 dark:bg-teal-500/15 dark:text-teal-200"
-                              >
-                                <ExternalLink className="h-3 w-3" />
-                                打开派发任务 #{tid}
-                              </Link>
-                            ))}
-                          </div>
-                        )}
-                      </>
-                    ) : (
-                      <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{m.content}</div>
-                    )}
-                  </div>
-                );
-              })
+                  );
+                })}
+                {liveTrace?.busy && <LiveAgentTraceCard live={liveTrace} />}
+              </>
+            )}
+
+            {/* Pending High-Risk Intercept Approvals */}
+            {pendingApprovals.length > 0 && (
+              <div className="space-y-2 pt-2">
+                {pendingApprovals.map((item) => {
+                  const busy = decidingId === item.id;
+                  return (
+                    <div
+                      key={item.id}
+                      className="rounded-lg border border-amber-500/50 bg-amber-500/10 p-3 space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2 font-mono text-xs">
+                        <span className="inline-flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
+                          <ShieldAlert className="h-4 w-4 animate-pulse" />
+                          安全审批请求 #{item.id} · {item.tool_name} ({item.rule_name})
+                        </span>
+                        <span className="text-[10px] text-muted-foreground">{formatTime(item.created_at)}</span>
+                      </div>
+                      {item.reason && <p className="text-xs text-foreground">{item.reason}</p>}
+                      <pre className="max-h-24 overflow-auto rounded border border-border bg-background p-2 font-mono text-[11px] whitespace-pre-wrap break-all">
+                        {formatJson(item.tool_input)}
+                      </pre>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleDecideApproval(item.id, "approve")}
+                          className="inline-flex flex-1 items-center justify-center gap-1 rounded bg-emerald-600 px-3 py-1.5 font-mono text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50 cursor-pointer"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                          {t("wb.right.approve")}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleDecideApproval(item.id, "deny")}
+                          className="inline-flex flex-1 items-center justify-center gap-1 rounded border border-rose-500/50 bg-rose-500/15 px-3 py-1.5 font-mono text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-500/25 disabled:opacity-50 cursor-pointer"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                          {t("wb.right.deny")}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
 

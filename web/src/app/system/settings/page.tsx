@@ -11,8 +11,9 @@ export default function SystemSettingsPage() {
 
   const [form, setForm] = useState<AppSettings>({
     max_workers: 3,
-    max_turns: 24,
-    run_timeout_sec: 180,
+    max_turns: 200,
+    unlimited_turns: false,
+    run_timeout_sec: 900,
     use_docker: true,
     language: "zh",
     permission_mode: "balanced",
@@ -51,8 +52,9 @@ export default function SystemSettingsPage() {
     try {
       const saved = await updateSettings({
         max_workers: Math.max(1, Number(form.max_workers) || 1),
-        max_turns: Math.max(1, Number(form.max_turns) || 1),
-        run_timeout_sec: Math.max(10, Number(form.run_timeout_sec) || 60),
+        max_turns: form.unlimited_turns ? 0 : Math.max(1, Number(form.max_turns) || 200),
+        unlimited_turns: Boolean(form.unlimited_turns),
+        run_timeout_sec: Math.max(10, Number(form.run_timeout_sec) || 900),
         use_docker: Boolean(form.use_docker),
         language: form.language === "en" ? "en" : "zh",
         permission_mode: form.permission_mode || "balanced",
@@ -133,12 +135,31 @@ export default function SystemSettingsPage() {
               <input
                 type="number"
                 min={1}
-                max={200}
-                value={form.max_turns}
+                max={5000}
+                disabled={Boolean(form.unlimited_turns)}
+                value={form.unlimited_turns ? 0 : form.max_turns}
                 onChange={(e) => setForm((f) => ({ ...f, max_turns: Number(e.target.value) || 1 }))}
-                className="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-sm focus:border-ring focus:outline-none"
+                className="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-sm focus:border-ring focus:outline-none disabled:opacity-50"
               />
               <p className="mt-1 text-[11px] text-muted-foreground">{t("settings.maxTurnsHint")}</p>
+              <label className="mt-2 flex items-start gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.unlimited_turns)}
+                  onChange={(e) =>
+                    setForm((f) => ({
+                      ...f,
+                      unlimited_turns: e.target.checked,
+                      max_turns: e.target.checked ? 0 : f.max_turns > 0 ? f.max_turns : 200,
+                    }))
+                  }
+                  className="mt-0.5 h-4 w-4 rounded border-input accent-primary"
+                />
+                <div>
+                  <div className="text-xs font-medium">{t("settings.unlimitedTurns")}</div>
+                  <p className="text-[11px] text-muted-foreground">{t("settings.unlimitedTurnsHint")}</p>
+                </div>
+              </label>
             </div>
           </div>
 

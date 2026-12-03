@@ -113,6 +113,99 @@ func (d *DB) ListActivity(ctx context.Context, taskID int64, nodeID *int64, afte
 	return out, cursor, nil
 }
 
+// ListLatestActivity returns up to limit most recent activity events for a task
+// (optionally older than beforeID when beforeID > 0) ordered ascending by id,
+// along with the highest known task activity ID (cursor) and whether older rows exist.
+func (d *DB) ListLatestActivity(ctx context.Context, taskID int64, nodeID *int64, beforeID int64, limit int) ([]Activity, int64, bool, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	fetchLimit := limit + 1
+
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	switch {
+	case nodeID != nil && beforeID > 0:
+		const q = `
+			SELECT ` + activityColumns + `
+			FROM activity
+			WHERE task_id = $1 AND node_id = $2 AND id < $3
+			ORDER BY id DESC
+			LIMIT $4
+		`
+		rows, err = d.Pool.Query(ctx, q, taskID, *nodeID, beforeID, fetchLimit)
+	case nodeID != nil:
+		const q = `
+			SELECT ` + activityColumns + `
+			FROM activity
+			WHERE task_id = $1 AND node_id = $2
+			ORDER BY id DESC
+			LIMIT $3
+		`
+		rows, err = d.Pool.Query(ctx, q, taskID, *nodeID, fetchLimit)
+	case beforeID > 0:
+		const q = `
+			SELECT ` + activityColumns + `
+			FROM activity
+			WHERE task_id = $1 AND id < $2
+			ORDER BY id DESC
+			LIMIT $3
+		`
+		rows, err = d.Pool.Query(ctx, q, taskID, beforeID, fetchLimit)
+	default:
+		const q = `
+			SELECT ` + activityColumns + `
+			FROM activity
+			WHERE task_id = $1
+			ORDER BY id DESC
+			LIMIT $2
+		`
+		rows, err = d.Pool.Query(ctx, q, taskID, fetchLimit)
+	}
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("list latest activity: %w", err)
+	}
+	defer rows.Close()
+
+	desc := make([]Activity, 0, fetchLimit)
+	for rows.Next() {
+		a, scanErr := scanActivity(rows)
+		if scanErr != nil {
+			return nil, 0, false, fmt.Errorf("scan latest activity: %w", scanErr)
+		}
+		desc = append(desc, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, false, fmt.Errorf("iterate latest activity: %w", err)
+	}
+
+	hasMore := false
+	if len(desc) > limit {
+		hasMore = true
+		desc = desc[:limit]
+	}
+
+	// Reverse into chronological ascending order.
+	out := make([]Activity, len(desc))
+	for i := range desc {
+		out[i] = desc[len(desc)-1-i]
+	}
+
+	var cursor int64
+	if len(out) > 0 {
+		cursor = out[len(out)-1].ID
+	}
+	if beforeID == 0 {
+		var maxID int64
+		if maxErr := d.Pool.QueryRow(ctx, `SELECT COALESCE(MAX(id), 0) FROM activity WHERE task_id = $1`, taskID).Scan(&maxID); maxErr == nil && maxID > cursor {
+			cursor = maxID
+		}
+	}
+	return out, cursor, hasMore, nil
+}
+
 // ListWorkerTraces returns all intent nodes for a task enriched with their activity_count in payload.
 func (d *DB) ListWorkerTraces(ctx context.Context, taskID int64) ([]AnalysisNode, error) {
 	const q = `

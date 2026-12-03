@@ -202,7 +202,7 @@ CREATE TABLE IF NOT EXISTS intercept_rules (
 
 CREATE TABLE IF NOT EXISTS intercept_pending (
     id          BIGSERIAL PRIMARY KEY,
-    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    task_id     BIGINT REFERENCES tasks(id) ON DELETE CASCADE,
     intent_id   BIGINT,
     worker      TEXT NOT NULL DEFAULT '',
     tool_name   TEXT NOT NULL,
@@ -214,6 +214,7 @@ CREATE TABLE IF NOT EXISTS intercept_pending (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     decided_at  TIMESTAMPTZ
 );
+ALTER TABLE intercept_pending ALTER COLUMN task_id DROP NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_ipending_task ON intercept_pending(task_id, status);
 
 CREATE TABLE IF NOT EXISTS intercept_audit (
@@ -289,3 +290,21 @@ CREATE TABLE IF NOT EXISTS commander_messages (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_cmd_msg_task ON commander_messages(COALESCE(task_id, 0), id);
+
+-- =====================================================================
+-- 8. Persistent LLM Token Usage Telemetry
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS token_usage (
+    id                 BIGSERIAL PRIMARY KEY,
+    task_id            BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
+    worker             TEXT NOT NULL DEFAULT '',
+    model              TEXT NOT NULL DEFAULT '',
+    provider           TEXT NOT NULL DEFAULT '',
+    cache_hit_tokens   BIGINT NOT NULL DEFAULT 0,
+    cache_miss_tokens  BIGINT NOT NULL DEFAULT 0,
+    output_tokens      BIGINT NOT NULL DEFAULT 0,
+    total_tokens       BIGINT NOT NULL DEFAULT 0,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_token_usage_created ON token_usage(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_token_usage_task ON token_usage(task_id);

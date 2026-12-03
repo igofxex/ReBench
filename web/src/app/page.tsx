@@ -21,13 +21,15 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
-import { deleteTask, getEnv, listMCPServers, listTasks } from "@/lib/api";
+import { deleteTask, getEnv, getTokenUsageStats, listMCPServers, listTasks } from "@/lib/api";
+import { getCached, isPageVisible, setCached } from "@/lib/cache";
 import { computeCoverage, formatDateTime, parseToolStatus } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import type { EnvInfo, MCPServer, Task } from "@/lib/types";
+import type { EnvInfo, MCPServer, Task, TokenUsageStats } from "@/lib/types";
 import { useAppStatus } from "@/components/app-shell";
 import { CreateTaskCard } from "@/components/create-task-card";
 import { StatusBadge } from "@/components/status-badge";
+import { TokenUsageCard } from "@/components/token-usage-card";
 
 const PREFERRED_TOOL_ORDER = [
   "gcc",
@@ -50,45 +52,74 @@ export default function DashboardPage() {
   const { t } = useI18n();
   const { activeLLM, depsReport, refreshStatus } = useAppStatus();
 
-  const [env, setEnv] = useState<EnvInfo | null>(null);
-  const [mcpServers, setMcpServers] = useState<MCPServer[]>([]);
-  const [tasks, setTasks] = useState<Task[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [env, setEnv] = useState<EnvInfo | null>(() => getCached<EnvInfo>("dash_env", 120_000)?.data ?? null);
+  const [mcpServers, setMcpServers] = useState<MCPServer[]>(() => getCached<MCPServer[]>("dash_mcp", 30_000)?.data ?? []);
+  const [tasks, setTasks] = useState<Task[]>(() => getCached<Task[]>("dash_tasks", 15_000)?.data ?? []);
+  const [tokenDays, setTokenDays] = useState<number>(14);
+  const [tokenStats, setTokenStats] = useState<TokenUsageStats | null>(
+    () => getCached<TokenUsageStats>("dash_tokens_14", 30_000)?.data ?? null,
+  );
+  const [loading, setLoading] = useState(() => !getCached<Task[]>("dash_tasks", 15_000));
   const [error, setError] = useState<string | null>(null);
 
-  const loadDashboard = useCallback(async (quiet = false) => {
-    if (!quiet) setLoading(true);
+  const loadDashboard = useCallback(async (quiet = false, forceEnv = false) => {
+    if (!quiet && tasks.length === 0) setLoading(true);
     try {
-      const [taskList, envRes, mcpRes] = await Promise.allSettled([
+      const cachedEnv = !forceEnv ? getCached<EnvInfo>("dash_env", 120_000) : null;
+      const cachedMcp = !forceEnv ? getCached<MCPServer[]>("dash_mcp", 30_000) : null;
+
+      const [taskList, envRes, mcpRes, tokRes] = await Promise.allSettled([
         listTasks(),
-        getEnv(),
-        listMCPServers(),
+        cachedEnv?.fresh ? Promise.resolve(cachedEnv.data) : getEnv(forceEnv),
+        cachedMcp?.fresh && quiet ? Promise.resolve(cachedMcp.data) : listMCPServers(),
+        getTokenUsageStats(tokenDays),
       ]);
       if (taskList.status === "fulfilled") {
         setTasks(taskList.value);
+        setCached("dash_tasks", taskList.value);
         setError(null);
       } else {
         setError(taskList.reason instanceof Error ? taskList.reason.message : "Failed to load tasks");
       }
-      if (envRes.status === "fulfilled") setEnv(envRes.value);
-      if (mcpRes.status === "fulfilled") setMcpServers(mcpRes.value);
+      if (envRes.status === "fulfilled") {
+        setEnv(envRes.value);
+        setCached("dash_env", envRes.value);
+      }
+      if (mcpRes.status === "fulfilled") {
+        setMcpServers(mcpRes.value);
+        setCached("dash_mcp", mcpRes.value);
+      }
+      if (tokRes.status === "fulfilled") {
+        setTokenStats(tokRes.value);
+        setCached(`dash_tokens_${tokenDays}`, tokRes.value);
+      }
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [tasks.length, tokenDays]);
 
   useEffect(() => {
-    void loadDashboard();
-    const timer = window.setInterval(() => {
-      void loadDashboard(true);
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [loadDashboard]);
+    const cachedTasks = getCached<Task[]>("dash_tasks", 10_000);
+    const cachedTok = getCached<TokenUsageStats>(`dash_tokens_${tokenDays}`, 15_000);
+    if (!cachedTasks?.fresh || !cachedTok?.fresh) {
+      void loadDashboard(Boolean(cachedTasks), false);
+    }
+  }, [loadDashboard, tokenDays]);
 
   const runningCount = useMemo(
     () => tasks.filter((x) => x.status === "running" || x.status === "queued").length,
     [tasks],
   );
+
+  useEffect(() => {
+    const intervalMs = runningCount > 0 ? 5000 : 15000;
+    const timer = window.setInterval(() => {
+      if (isPageVisible()) {
+        void loadDashboard(true, false);
+      }
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [loadDashboard, runningCount]);
   const connectedMcps = useMemo(
     () => mcpServers.filter((s) => s.status === "connected").length,
     [mcpServers],
@@ -125,7 +156,7 @@ export default function DashboardPage() {
           type="button"
           onClick={() => {
             void refreshStatus();
-            void loadDashboard();
+            void loadDashboard(false, true);
           }}
           className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:bg-accent transition-colors cursor-pointer"
         >
@@ -238,6 +269,23 @@ export default function DashboardPage() {
           </div>
         </Link>
       </div>
+
+      {/* Token Usage Telemetry */}
+      <TokenUsageCard
+        stats={tokenStats}
+        days={tokenDays}
+        onChangeDays={(d) => {
+          setTokenDays(d);
+          const cached = getCached<TokenUsageStats>(`dash_tokens_${d}`, 30_000);
+          if (cached) setTokenStats(cached.data);
+          void getTokenUsageStats(d)
+            .then((s) => {
+              setTokenStats(s);
+              setCached(`dash_tokens_${d}`, s);
+            })
+            .catch(() => {});
+        }}
+      />
 
       {/* Main Content Grid: Quick Task Creation + Recent Tasks */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">

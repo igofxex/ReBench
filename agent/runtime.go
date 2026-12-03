@@ -22,32 +22,37 @@ const (
 
 // RunOptions configures one multi-turn streaming agent execution loop.
 type RunOptions struct {
-	TaskID       int64
-	IntentID     *int64
-	Worker       string
-	RunDir       string
-	Model        string
-	System       string
-	UserPrompt   string
-	History      []Message
-	MaxTurns     int
-	MaxTokens    int
-	RunTimeout   time.Duration
-	Provider     LLMProvider
-	Tools        []RegisteredTool
-	Guard        *guard.Guard
-	DrainSteer   func(intentID int64) (string, bool)
-	SettlePrompt string
-	Emit         EmitFunc
+	TaskID         int64
+	IntentID       *int64
+	Worker         string
+	RunDir         string
+	Model          string
+	System         string
+	UserPrompt     string
+	History        []Message
+	MaxTurns       int
+	UnlimitedTurns bool
+	MaxTokens      int
+	RunTimeout     time.Duration
+	Provider       LLMProvider
+	Tools          []RegisteredTool
+	Guard          *guard.Guard
+	DrainSteer     func(intentID int64) (string, bool)
+	SettlePrompt   string
+	Emit           EmitFunc
+	OnStream       func(StreamProgress)
+	RecordUsage    func(UsageEntry)
 }
 
 // RunResult summarizes the outcome of RunLoop.
 type RunResult struct {
-	FinalText    string
-	Reason       string // completed | max_turns | timeout | cancelled | error
-	Turns        int
-	InputTokens  int
-	OutputTokens int
+	FinalText       string
+	Reason          string // completed | max_turns | timeout | cancelled | error
+	Turns           int
+	InputTokens     int
+	OutputTokens    int
+	CacheHitTokens  int
+	CacheMissTokens int
 }
 
 // RunLoop executes a streaming multi-turn LLM + tool loop with activity emission,
@@ -97,14 +102,22 @@ func RunLoop(ctx context.Context, opts RunOptions) (RunResult, error) {
 			settleReason = "timeout"
 			break
 		}
-		if opts.MaxTurns > 0 && res.Turns >= opts.MaxTurns {
+		if !opts.UnlimitedTurns && opts.MaxTurns > 0 && res.Turns >= opts.MaxTurns {
 			enterSettlement = true
 			settleReason = "max_turns"
 			break
 		}
 
 		res.Turns++
-		resp, err := streamOneTurn(mainCtx, opts, messages, allDefs)
+		safeStream(opts.OnStream, StreamProgress{
+			TaskID: opts.TaskID,
+			Worker: opts.Worker,
+			Kind:   "turn_start",
+			Turn:   res.Turns,
+		})
+
+		compacted := compactMessagesForLongRun(messages)
+		resp, err := streamOneTurn(mainCtx, opts, compacted, allDefs, res.Turns)
 		if err != nil {
 			if opts.RunTimeout > 0 && errors.Is(mainCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 				enterSettlement = true
@@ -113,16 +126,23 @@ func RunLoop(ctx context.Context, opts RunOptions) (RunResult, error) {
 			}
 			if ctx.Err() != nil {
 				res.Reason = "cancelled"
+				safeStream(opts.OnStream, StreamProgress{TaskID: opts.TaskID, Worker: opts.Worker, Kind: "error", Summary: ctx.Err().Error()})
 				emitTerminalResult(opts, res, true, "任务已取消: "+ctx.Err().Error())
 				return res, ctx.Err()
 			}
 			res.Reason = "error"
+			safeStream(opts.OnStream, StreamProgress{TaskID: opts.TaskID, Worker: opts.Worker, Kind: "error", Summary: err.Error()})
 			emitTerminalResult(opts, res, true, "执行出错: "+err.Error())
 			return res, err
 		}
 
+		hit, miss := normalizeTurnCacheTokens(resp)
 		res.InputTokens += resp.InputTokens
 		res.OutputTokens += resp.OutputTokens
+		res.CacheHitTokens += hit
+		res.CacheMissTokens += miss
+		recordTurnUsage(opts, resp, hit, miss)
+
 		messages = append(messages, Message{
 			Role:      "assistant",
 			Content:   resp.Text,
@@ -140,6 +160,7 @@ func RunLoop(ctx context.Context, opts RunOptions) (RunResult, error) {
 			}
 			res.FinalText = resp.Text
 			res.Reason = "completed"
+			safeStream(opts.OnStream, StreamProgress{TaskID: opts.TaskID, Worker: opts.Worker, Kind: "done", Turn: res.Turns, Detail: res.FinalText})
 			emitTerminalResult(opts, res, false, res.FinalText)
 			return res, nil
 		}
@@ -172,13 +193,19 @@ func RunLoop(ctx context.Context, opts RunOptions) (RunResult, error) {
 			if ctx.Err() != nil || settleCtx.Err() != nil {
 				break
 			}
-			resp, err := streamOneTurn(settleCtx, opts, messages, settleDefs)
+			compacted := compactMessagesForLongRun(messages)
+			resp, err := streamOneTurn(settleCtx, opts, compacted, settleDefs, res.Turns+1)
 			if err != nil {
 				break
 			}
 			res.Turns++
+			hit, miss := normalizeTurnCacheTokens(resp)
 			res.InputTokens += resp.InputTokens
 			res.OutputTokens += resp.OutputTokens
+			res.CacheHitTokens += hit
+			res.CacheMissTokens += miss
+			recordTurnUsage(opts, resp, hit, miss)
+
 			messages = append(messages, Message{
 				Role:      "assistant",
 				Content:   resp.Text,
@@ -203,6 +230,7 @@ func RunLoop(ctx context.Context, opts RunOptions) (RunResult, error) {
 		if strings.TrimSpace(res.FinalText) == "" {
 			res.FinalText = fmt.Sprintf("已进入结算并完成收尾 (%s)", settleReason)
 		}
+		safeStream(opts.OnStream, StreamProgress{TaskID: opts.TaskID, Worker: opts.Worker, Kind: "done", Turn: res.Turns, Detail: res.FinalText})
 		emitTerminalResult(opts, res, false, res.FinalText)
 		return res, nil
 	}
@@ -212,11 +240,38 @@ func RunLoop(ctx context.Context, opts RunOptions) (RunResult, error) {
 	return res, ctx.Err()
 }
 
-func streamOneTurn(ctx context.Context, opts RunOptions, messages []Message, defs []ToolDef) (*LLMResponse, error) {
+func streamOneTurn(ctx context.Context, opts RunOptions, messages []Message, defs []ToolDef, turn int) (*LLMResponse, error) {
 	var buf strings.Builder
 	var bufKind string
+	var deltaBuf strings.Builder
+	var deltaKind string
+	lastPush := time.Now()
+
+	flushDelta := func(force bool) {
+		if opts.OnStream == nil || deltaBuf.Len() == 0 {
+			return
+		}
+		if !force && deltaBuf.Len() < 48 && time.Since(lastPush) < 120*time.Millisecond {
+			return
+		}
+		evKind := "text_delta"
+		if deltaKind == "thinking" {
+			evKind = "thinking_delta"
+		}
+		chunk := deltaBuf.String()
+		deltaBuf.Reset()
+		lastPush = time.Now()
+		safeStream(opts.OnStream, StreamProgress{
+			TaskID: opts.TaskID,
+			Worker: opts.Worker,
+			Kind:   evKind,
+			Turn:   turn,
+			Text:   chunk,
+		})
+	}
 
 	flush := func() {
+		flushDelta(true)
 		if buf.Len() == 0 {
 			return
 		}
@@ -253,26 +308,38 @@ func streamOneTurn(ctx context.Context, opts RunOptions, messages []Message, def
 			if bufKind != "" && bufKind != ev.Kind {
 				flush()
 			}
+			if deltaKind != "" && deltaKind != ev.Kind {
+				flushDelta(true)
+			}
 			bufKind = ev.Kind
 			buf.WriteString(ev.Text)
+			deltaKind = ev.Kind
+			deltaBuf.WriteString(ev.Text)
+			flushDelta(false)
 		case "tool_call":
 			flush()
-		case "usage":
-			if ev.InputTokens > 0 || ev.OutputTokens > 0 {
-				safeEmit(opts.Emit, db.Activity{
-					TaskID:       opts.TaskID,
-					NodeID:       opts.IntentID,
-					Worker:       opts.Worker,
-					Kind:         "usage",
-					InputTokens:  intPtr(ev.InputTokens),
-					OutputTokens: intPtr(ev.OutputTokens),
-				})
-			}
 		case "done":
 			flush()
 		}
 	})
 	flush()
+	if err == nil && resp != nil && (resp.InputTokens > 0 || resp.OutputTokens > 0 || resp.CacheHitTokens > 0 || resp.CacheMissTokens > 0) {
+		hit, miss := normalizeTurnCacheTokens(resp)
+		meta, _ := json.Marshal(map[string]any{
+			"cache_hit_tokens":  hit,
+			"cache_miss_tokens": miss,
+			"model":             opts.Model,
+		})
+		safeEmit(opts.Emit, db.Activity{
+			TaskID:       opts.TaskID,
+			NodeID:       opts.IntentID,
+			Worker:       opts.Worker,
+			Kind:         "usage",
+			Metadata:     meta,
+			InputTokens:  intPtr(hit + miss),
+			OutputTokens: intPtr(resp.OutputTokens),
+		})
+	}
 	return resp, err
 }
 
@@ -298,11 +365,30 @@ func invokeToolWithSafety(
 		Summary:   tc.Name + " " + firstLine(string(rawArgs), 200),
 		Detail:    string(rawArgs),
 	})
+	safeStream(opts.OnStream, StreamProgress{
+		TaskID:    opts.TaskID,
+		Worker:    opts.Worker,
+		Kind:      "tool_use",
+		Tool:      tc.Name,
+		ToolUseID: tc.ID,
+		Summary:   tc.Name + " " + firstLine(string(rawArgs), 200),
+		Detail:    string(rawArgs),
+	})
 
 	emitResult := func(out string, isErr bool) (string, bool) {
 		safeEmit(opts.Emit, db.Activity{
 			TaskID:    opts.TaskID,
 			NodeID:    opts.IntentID,
+			Worker:    opts.Worker,
+			Kind:      "tool_result",
+			Tool:      tc.Name,
+			ToolUseID: tc.ID,
+			IsError:   isErr,
+			Summary:   firstLine(out, 200),
+			Detail:    out,
+		})
+		safeStream(opts.OnStream, StreamProgress{
+			TaskID:    opts.TaskID,
 			Worker:    opts.Worker,
 			Kind:      "tool_result",
 			Tool:      tc.Name,
@@ -332,6 +418,7 @@ func invokeToolWithSafety(
 	}
 
 	// 2. Guard PreToolUse check.
+	execCtx := ctx
 	if opts.Guard != nil {
 		pre := opts.Guard.PreToolUse(ctx, guard.HookEvent{
 			TaskID:   opts.TaskID,
@@ -344,11 +431,12 @@ func invokeToolWithSafety(
 		if pre.Decision == "block" {
 			return emitResult(pre.Message, true)
 		}
+		execCtx = withGuardApproved(ctx)
 	}
 
 	// 3. guard.GuardPanic execution wrapper.
 	out, execErr := guard.GuardPanic(tc.Name, func() (string, error) {
-		return rt.Handler(ctx, rawArgs)
+		return rt.Handler(execCtx, rawArgs)
 	})
 
 	isErr := execErr != nil
@@ -378,6 +466,11 @@ func invokeToolWithSafety(
 }
 
 func emitTerminalResult(opts RunOptions, res RunResult, isErr bool, text string) {
+	meta, _ := json.Marshal(map[string]any{
+		"cache_hit_tokens":  res.CacheHitTokens,
+		"cache_miss_tokens": res.CacheMissTokens,
+		"model":             opts.Model,
+	})
 	safeEmit(opts.Emit, db.Activity{
 		TaskID:       opts.TaskID,
 		NodeID:       opts.IntentID,
@@ -386,7 +479,71 @@ func emitTerminalResult(opts RunOptions, res RunResult, isErr bool, text string)
 		IsError:      isErr,
 		Summary:      firstLine(text, 400),
 		Detail:       text,
+		Metadata:     meta,
 		InputTokens:  intPtr(res.InputTokens),
 		OutputTokens: intPtr(res.OutputTokens),
 	})
+}
+
+func normalizeTurnCacheTokens(resp *LLMResponse) (hit int, miss int) {
+	if resp == nil {
+		return 0, 0
+	}
+	hit = resp.CacheHitTokens
+	miss = resp.CacheMissTokens
+	if hit == 0 && miss == 0 && resp.InputTokens > 0 {
+		miss = resp.InputTokens
+	}
+	if hit < 0 {
+		hit = 0
+	}
+	if miss < 0 {
+		miss = 0
+	}
+	return hit, miss
+}
+
+func recordTurnUsage(opts RunOptions, resp *LLMResponse, hit, miss int) {
+	if opts.RecordUsage == nil || resp == nil {
+		return
+	}
+	if hit == 0 && miss == 0 && resp.OutputTokens == 0 {
+		return
+	}
+	opts.RecordUsage(UsageEntry{
+		TaskID:          opts.TaskID,
+		Worker:          opts.Worker,
+		Model:           opts.Model,
+		CacheHitTokens:  hit,
+		CacheMissTokens: miss,
+		OutputTokens:    resp.OutputTokens,
+	})
+}
+
+func safeStream(fn func(StreamProgress), ev StreamProgress) {
+	if fn != nil {
+		fn(ev)
+	}
+}
+
+// compactMessagesForLongRun keeps the initial prompt and recent turns intact while
+// trimming older large tool outputs so 200+ turn runs do not overflow context limits.
+func compactMessagesForLongRun(messages []Message) []Message {
+	const (
+		compactThreshold = 48
+		keepRecent       = 24
+		maxOldToolBytes  = 900
+	)
+	if len(messages) <= compactThreshold {
+		return messages
+	}
+	cutoff := len(messages) - keepRecent
+	out := make([]Message, len(messages))
+	copy(out, messages)
+	for i := 1; i < cutoff; i++ {
+		if out[i].Role == "tool" && len(out[i].Content) > maxOldToolBytes {
+			out[i].Content = out[i].Content[:maxOldToolBytes] + "\n...[older tool output compacted for multi-turn budget]"
+		}
+	}
+	return out
 }

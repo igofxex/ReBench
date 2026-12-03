@@ -16,6 +16,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { controlTask, deleteTask, listTasks } from "@/lib/api";
+import { getCached, isPageVisible, setCached } from "@/lib/cache";
 import { computeCoverage, formatDateTime } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import type { Task } from "@/lib/types";
@@ -27,8 +28,8 @@ const STATUS_FILTERS = ["all", "running", "queued", "paused", "done", "failed"] 
 export default function TasksPage() {
   const { t } = useI18n();
 
-  const [tasks, setTasks] = useState<Task[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [tasks, setTasks] = useState<Task[]>(() => getCached<Task[]>("dash_tasks", 15_000)?.data ?? []);
+  const [loading, setLoading] = useState(() => !getCached<Task[]>("dash_tasks", 15_000));
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>("all");
@@ -37,25 +38,40 @@ export default function TasksPage() {
   const [batchDeleting, setBatchDeleting] = useState(false);
 
   const fetchTasks = useCallback(async (quiet = false) => {
-    if (!quiet) setLoading(true);
+    if (!quiet && tasks.length === 0) setLoading(true);
     try {
       const list = await listTasks();
       setTasks(list);
+      setCached("dash_tasks", list);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load tasks");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [tasks.length]);
 
   useEffect(() => {
-    void fetchTasks();
-    const timer = window.setInterval(() => {
-      void fetchTasks(true);
-    }, 4000);
-    return () => window.clearInterval(timer);
+    const cached = getCached<Task[]>("dash_tasks", 8_000);
+    if (!cached?.fresh) {
+      void fetchTasks(Boolean(cached));
+    }
   }, [fetchTasks]);
+
+  const hasActiveTasks = useMemo(
+    () => tasks.some((item) => item.status === "running" || item.status === "queued"),
+    [tasks],
+  );
+
+  useEffect(() => {
+    const intervalMs = hasActiveTasks ? 4000 : 12000;
+    const timer = window.setInterval(() => {
+      if (isPageVisible()) {
+        void fetchTasks(true);
+      }
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [fetchTasks, hasActiveTasks]);
 
   const handleControl = async (taskId: number, action: "start" | "pause" | "resume") => {
     setBusyMap((prev) => ({ ...prev, [taskId]: action }));

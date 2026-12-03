@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Compass,
@@ -17,7 +17,8 @@ import {
 } from "lucide-react";
 import { extractNodeText, formatJson, formatTime } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import type { AnalysisNode, ChatTurn, InterceptAudit, InterceptPending } from "@/lib/types";
+import type { AnalysisNode, ChatTurn, InterceptAudit, InterceptPending, LiveChatSnapshot } from "@/lib/types";
+import { CompletedTraceDisclosure, LiveAgentTraceCard } from "./live-agent-trace";
 import { Markdown } from "./markdown";
 import { StatusBadge } from "./status-badge";
 
@@ -33,6 +34,7 @@ interface RightPaneProps {
   chatMode?: "claudecode" | "mainagent";
   onChangeChatMode?: (mode: "claudecode" | "mainagent") => void;
   chatBusy?: boolean;
+  liveTrace?: LiveChatSnapshot | null;
   isMaximized?: boolean;
   onToggleMaximize?: () => void;
 }
@@ -49,10 +51,12 @@ export function RightPane({
   chatMode = "claudecode",
   onChangeChatMode,
   chatBusy = false,
+  liveTrace = null,
   isMaximized,
   onToggleMaximize,
 }: RightPaneProps) {
   const { t } = useI18n();
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const [interceptTab, setInterceptTab] = useState<"pending" | "audit">("pending");
   const [decidingId, setDecidingId] = useState<number | null>(null);
   const [interceptErr, setInterceptErr] = useState<string | null>(null);
@@ -77,6 +81,13 @@ export function RightPane({
     () => pendingItems.filter((p) => p.status === "pending"),
     [pendingItems],
   );
+
+  useEffect(() => {
+    const el = chatScrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [chatTurns.length, liveTrace?.thinking?.length, liveTrace?.text?.length, liveTrace?.tools?.length, liveTrace?.busy]);
 
   const handleDecide = async (pendingId: number, action: "approve" | "deny") => {
     setDecidingId(pendingId);
@@ -392,44 +403,48 @@ export function RightPane({
           )}
         </div>
 
-        <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
-          {chatTurns.length === 0 ? (
+        <div ref={chatScrollRef} className="flex-1 overflow-y-auto p-3 space-y-2.5">
+          {chatTurns.length === 0 && !liveTrace?.busy ? (
             <div className="py-8 text-center font-mono text-xs text-muted-foreground">
               {chatMode === "claudecode" ? t("cc.placeholder") : t("wb.right.chatEmpty")}
             </div>
           ) : (
-            chatTurns.map((turn) => (
-              <div
-                key={turn.id}
-                className={`rounded-md border p-2.5 text-xs leading-relaxed ${
-                  turn.role === "user"
-                    ? "ml-6 border-teal-500/35 bg-teal-50/70 text-foreground dark:bg-teal-500/15"
-                    : "mr-4 border-border bg-card text-foreground"
-                }`}
-              >
-                <div className="mb-1 flex items-center justify-between font-mono text-[10px] text-muted-foreground">
-                  <span
-                    className={
-                      turn.role === "user"
-                        ? "text-teal-700 dark:text-teal-400 font-semibold"
-                        : "text-emerald-700 dark:text-emerald-400 font-semibold"
-                    }
-                  >
-                    {turn.role === "user"
-                      ? t("wb.right.operator")
-                      : chatMode === "claudecode"
-                        ? t("cc.agentTag")
-                        : t("wb.right.mainagent")}
-                  </span>
-                  <span>{formatTime(turn.timestamp)}</span>
+            <>
+              {chatTurns.map((turn) => (
+                <div
+                  key={turn.id}
+                  className={`rounded-md border p-2.5 text-xs leading-relaxed ${
+                    turn.role === "user"
+                      ? "ml-6 border-teal-500/35 bg-teal-50/70 text-foreground dark:bg-teal-500/15"
+                      : "mr-4 border-border bg-card text-foreground"
+                  }`}
+                >
+                  <div className="mb-1 flex items-center justify-between font-mono text-[10px] text-muted-foreground">
+                    <span
+                      className={
+                        turn.role === "user"
+                          ? "text-teal-700 dark:text-teal-400 font-semibold"
+                          : "text-emerald-700 dark:text-emerald-400 font-semibold"
+                      }
+                    >
+                      {turn.role === "user"
+                        ? t("wb.right.operator")
+                        : chatMode === "claudecode"
+                          ? t("cc.agentTag")
+                          : t("wb.right.mainagent")}
+                    </span>
+                    <span>{formatTime(turn.timestamp)}</span>
+                  </div>
+                  {turn.role === "assistant" && turn.trace && <CompletedTraceDisclosure trace={turn.trace} />}
+                  {turn.role === "assistant" ? (
+                    <Markdown text={turn.content} compact />
+                  ) : (
+                    <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.content}</div>
+                  )}
                 </div>
-                {turn.role === "assistant" ? (
-                  <Markdown text={turn.content} compact />
-                ) : (
-                  <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.content}</div>
-                )}
-              </div>
-            ))
+              ))}
+              {liveTrace?.busy && <LiveAgentTraceCard live={liveTrace} />}
+            </>
           )}
         </div>
 

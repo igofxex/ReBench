@@ -50,6 +50,7 @@ func (w *Worker) Execute(ctx context.Context, workerName string, taskID int64, i
 	samplesDir := ensureSamplesDir(w.cfg.WorkDir, taskID)
 	runDir := ensureIntentDir(w.cfg.WorkDir, taskID, intent.ID)
 	configureGuardSamplesDir(w.cfg.Guard, samplesDir)
+	configureGuardWorkDir(w.cfg.Guard, w.cfg.WorkDir)
 
 	ov, ovErr := w.cfg.DB.GraphOverview(ctx, taskID)
 
@@ -61,6 +62,7 @@ func (w *Worker) Execute(ctx context.Context, workerName string, taskID int64, i
 		TaskID:     taskID,
 		IntentID:   intent.ID,
 		Worker:     workerName,
+		WorkDir:    w.cfg.WorkDir,
 		RunDir:     runDir,
 		SamplesDir: samplesDir,
 		Callbacks:  w.cb,
@@ -96,20 +98,23 @@ func (w *Worker) Execute(ctx context.Context, workerName string, taskID int64, i
 
 	allTools := append(BuildWorkerTools(tc), mcpTools...)
 	runRes, runErr := RunLoop(ctx, RunOptions{
-		TaskID:     taskID,
-		IntentID:   &intentID,
-		Worker:     workerName,
-		RunDir:     runDir,
-		Model:      w.cfg.Model,
-		System:     sysPrompt,
-		UserPrompt: userPrompt,
-		MaxTurns:   w.cfg.MaxTurns,
-		RunTimeout: w.cfg.RunTimeout,
-		Provider:   w.cfg.Provider,
-		Tools:      allTools,
-		Guard:      w.cfg.Guard,
-		DrainSteer: w.cb.DrainSteer,
-		Emit:       wrappedEmit,
+		TaskID:         taskID,
+		IntentID:       &intentID,
+		Worker:         workerName,
+		RunDir:         runDir,
+		Model:          w.cfg.Model,
+		System:         sysPrompt,
+		UserPrompt:     userPrompt,
+		MaxTurns:       w.cfg.MaxTurns,
+		UnlimitedTurns: w.cfg.UnlimitedTurns,
+		RunTimeout:     w.cfg.RunTimeout,
+		Provider:       w.cfg.Provider,
+		Tools:          allTools,
+		Guard:          w.cfg.Guard,
+		DrainSteer:     w.cb.DrainSteer,
+		Emit:           wrappedEmit,
+		OnStream:       w.cb.OnStream,
+		RecordUsage:    w.cb.RecordUsage,
 	})
 
 	return runRes.Reason, tc.WritesCount(), runErr

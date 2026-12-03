@@ -108,11 +108,11 @@ func (d *DB) CreateTask(ctx context.Context, title, goal, workDir string, maxWor
 	if maxWorkers <= 0 {
 		maxWorkers = 3
 	}
-	if maxTurns <= 0 {
-		maxTurns = 24
+	if maxTurns < 0 {
+		maxTurns = 0
 	}
 	if runTimeoutSec <= 0 {
-		runTimeoutSec = 180
+		runTimeoutSec = 900
 	}
 
 	tx, err := d.Pool.Begin(ctx)

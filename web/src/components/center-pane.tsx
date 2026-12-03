@@ -38,6 +38,9 @@ interface CenterPaneProps {
   taskStatus?: string;
   streamState: "connecting" | "live" | "reconnecting" | "offline";
   lastCursor: number;
+  hasMoreEarlier?: boolean;
+  loadingEarlier?: boolean;
+  onLoadEarlier?: () => void;
   isMaximized?: boolean;
   onToggleMaximize?: () => void;
 }
@@ -109,6 +112,9 @@ export function CenterPane({
   taskStatus,
   streamState,
   lastCursor,
+  hasMoreEarlier,
+  loadingEarlier,
+  onLoadEarlier,
   isMaximized,
   onToggleMaximize,
 }: CenterPaneProps) {
@@ -719,7 +725,7 @@ export function CenterPane({
               </div>
             ) : (
               <>
-                {hiddenEarlierCount > 0 && (
+                {hiddenEarlierCount > 0 ? (
                   <div className="flex justify-center pb-1">
                     <button
                       type="button"
@@ -729,6 +735,21 @@ export function CenterPane({
                       还有 {hiddenEarlierCount} 条更早记录 · 点击展开 +120
                     </button>
                   </div>
+                ) : (
+                  hasMoreEarlier &&
+                  onLoadEarlier && (
+                    <div className="flex justify-center pb-1">
+                      <button
+                        type="button"
+                        disabled={loadingEarlier}
+                        onClick={onLoadEarlier}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 font-mono text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50 cursor-pointer"
+                      >
+                        {loadingEarlier && <Loader2 className="h-3 w-3 animate-spin" />}
+                        加载更早数据库历史记录 (+200)
+                      </button>
+                    </div>
+                  )
                 )}
                 {visibleTimeline.map((item) => {
                   if (item.type === "tool_pair") {

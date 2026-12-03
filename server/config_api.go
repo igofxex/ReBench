@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -156,6 +157,10 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if s.engine != nil {
 		s.engine.Cfg.UseDocker = saved.UseDocker
 		s.engine.Cfg.MaxTurns = saved.MaxTurns
+		s.engine.Cfg.UnlimitedTurns = saved.UnlimitedTurns
+		if saved.RunTimeoutSec > 0 {
+			s.engine.Cfg.RunTimeout = time.Duration(saved.RunTimeoutSec) * time.Second
+		}
 	}
 	if s.ic != nil {
 		s.ic.SetPermissionMode(saved.PermissionMode)

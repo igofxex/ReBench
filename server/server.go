@@ -97,10 +97,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/intercept/pending", s.handleTaskInterceptPending)
 	mux.HandleFunc("GET /api/tasks/{id}/intercept/audit", s.handleTaskInterceptAudit)
 
+	mux.HandleFunc("GET /api/intercept/pending", s.handleGlobalInterceptPending)
 	mux.HandleFunc("POST /api/intercept/pending/{id}/decide", s.handleDecideInterceptPending)
 	mux.HandleFunc("GET /api/intercept/rules", s.handleListInterceptRules)
 	mux.HandleFunc("POST /api/intercept/rules", s.handleUpsertInterceptRule)
 	mux.HandleFunc("DELETE /api/intercept/rules/{id}", s.handleDeleteInterceptRule)
+
+	mux.HandleFunc("GET /api/stats/tokens", s.handleTokenStats)
 
 	mux.HandleFunc("GET /api/llm/profiles", s.handleListLLMProfiles)
 	mux.HandleFunc("POST /api/llm/profiles", s.handleUpsertLLMProfile)
@@ -111,6 +114,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/claude-code/status", s.handleClaudeCodeStatus)
 	mux.HandleFunc("POST /api/claude-code/test", s.handleClaudeCodeTest)
 	mux.HandleFunc("GET /api/claude-code/messages", s.handleClaudeCodeMessages)
+	mux.HandleFunc("GET /api/claude-code/stream", s.handleClaudeCodeStream)
 	mux.HandleFunc("POST /api/claude-code/chat", s.handleClaudeCodeChat)
 	mux.HandleFunc("DELETE /api/claude-code/messages", s.handleClaudeCodeClear)
 
@@ -183,19 +187,43 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleEnv(w http.ResponseWriter, r *http.Request) {
-	report := sandbox.InspectEnv(r.Context())
+	if r.URL.Query().Get("refresh") == "1" {
+		sandbox.InvalidateEnvCache()
+	}
+	report := sandbox.InspectEnvCached(r.Context())
 	writeJSON(w, http.StatusOK, report)
 }
 
 func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
-	tasks, err := s.db.ListTasks(r.Context())
+	ctx := r.Context()
+	tasks, err := s.db.ListTasks(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	ids := make([]int64, len(tasks))
+	for i, t := range tasks {
+		ids[i] = t.ID
+	}
+	samplesMap, _ := s.db.ListSamplesByTaskIDs(ctx, ids)
+	covMap, _ := s.db.TaskCoverageByTaskIDs(ctx, ids)
+
 	dtos := make([]taskDTO, 0, len(tasks))
 	for _, t := range tasks {
-		dtos = append(dtos, s.enrichTask(r.Context(), t))
+		dto := taskDTO{Task: t}
+		if smps := samplesMap[t.ID]; len(smps) > 0 {
+			dto.Samples = smps
+			first := smps[0]
+			dto.Sample = &first
+		}
+		if cov, ok := covMap[t.ID]; ok {
+			covCopy := cov
+			dto.Coverage = &covCopy
+		} else {
+			zero := db.CoverageStats{}
+			dto.Coverage = &zero
+		}
+		dtos = append(dtos, dto)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tasks": dtos})
 }
@@ -281,7 +309,11 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 			maxWorkers = st.MaxWorkers
 		}
 		if maxTurns <= 0 {
-			maxTurns = st.MaxTurns
+			if st.UnlimitedTurns {
+				maxTurns = 0
+			} else {
+				maxTurns = st.MaxTurns
+			}
 		}
 		if runTimeoutSec <= 0 {
 			runTimeoutSec = st.RunTimeoutSec
@@ -640,11 +672,36 @@ func (s *Server) handleActivityHistory(w http.ResponseWriter, r *http.Request) {
 	if afterID == 0 {
 		afterID = int64(atoiDefault(r.URL.Query().Get("since"), 0))
 	}
+	beforeID := int64(atoiDefault(r.URL.Query().Get("before"), 0))
+	tailMode := r.URL.Query().Get("tail") == "1" || r.URL.Query().Get("latest") == "1" || beforeID > 0
+
 	var nodePtr *int64
 	if rawNode := strings.TrimSpace(r.URL.Query().Get("node_id")); rawNode != "" {
 		if n, err := strconv.ParseInt(rawNode, 10, 64); err == nil {
 			nodePtr = &n
 		}
+	}
+
+	if tailMode && afterID == 0 {
+		items, cursor, hasMore, err := s.db.ListLatestActivity(r.Context(), taskID, nodePtr, beforeID, limit)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		for i := range items {
+			items[i] = trimActivityForUI(items[i])
+		}
+		var oldestID int64
+		if len(items) > 0 {
+			oldestID = items[0].ID
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"items":     items,
+			"cursor":    cursor,
+			"has_more":  hasMore,
+			"oldest_id": oldestID,
+		})
+		return
 	}
 
 	items, cursor, err := s.db.ListActivity(r.Context(), taskID, nodePtr, afterID, limit)
@@ -731,6 +788,8 @@ func (s *Server) handleActivityStream(w http.ResponseWriter, r *http.Request) {
 	}
 	ch, unsub := s.engine.Broadcaster.Subscribe(taskID)
 	defer unsub()
+	streamCh, unsubStream := s.engine.Broadcaster.SubscribeStream(taskID)
+	defer unsubStream()
 
 	sendSSE := func(a db.Activity) {
 		a = trimActivityForUI(a)
@@ -739,6 +798,15 @@ func (s *Server) handleActivityStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = fmt.Fprintf(w, "id: %d\ndata: %s\n\n", a.ID, b)
+		flusher.Flush()
+	}
+
+	sendStreamDelta := func(ev agent.StreamProgress) {
+		b, err := json.Marshal(ev)
+		if err != nil {
+			return
+		}
+		_, _ = fmt.Fprintf(w, "event: live_delta\ndata: %s\n\n", b)
 		flusher.Flush()
 	}
 
@@ -781,6 +849,11 @@ func (s *Server) handleActivityStream(w http.ResponseWriter, r *http.Request) {
 			}
 			since = a.ID
 			sendSSE(a)
+		case ev, ok := <-streamCh:
+			if !ok {
+				continue
+			}
+			sendStreamDelta(ev)
 		case <-ping.C:
 			_, _ = fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
@@ -930,10 +1003,31 @@ func (s *Server) handleDecideInterceptPending(w http.ResponseWriter, r *http.Req
 	})
 }
 
+func (s *Server) handleGlobalInterceptPending(w http.ResponseWriter, r *http.Request) {
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	taskID := int64(atoiDefault(r.URL.Query().Get("task_id"), -1))
+	items, err := s.db.ListPendingIntercepts(r.Context(), taskID, status)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleTokenStats(w http.ResponseWriter, r *http.Request) {
+	days := atoiDefault(r.URL.Query().Get("days"), 14)
+	stats, err := s.db.GetTokenUsageStats(r.Context(), days, time.Local)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, stats)
+}
+
 func (s *Server) getPendingByID(ctx context.Context, pendingID int64) (db.InterceptPending, error) {
 	var p db.InterceptPending
 	err := s.db.Pool.QueryRow(ctx,
-		`SELECT id, task_id, intent_id, worker, tool_name, tool_input, rule_name, reason, status, decided_by, created_at, decided_at
+		`SELECT id, COALESCE(task_id, 0), intent_id, worker, tool_name, tool_input, rule_name, reason, status, decided_by, created_at, decided_at
 		 FROM intercept_pending WHERE id = $1`,
 		pendingID,
 	).Scan(

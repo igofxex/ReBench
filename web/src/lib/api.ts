@@ -1,3 +1,4 @@
+import { invalidateCache } from "./cache";
 import type {
   Activity,
   AppSettings,
@@ -13,6 +14,7 @@ import type {
   InterceptPending,
   InterceptRule,
   LLMProfile,
+  LiveChatSnapshot,
   MCPServer,
   RepairDepResult,
   Sample,
@@ -20,6 +22,7 @@ import type {
   Task,
   TestClaudeCodeResult,
   TestLLMProfileResult,
+  TokenUsageStats,
   UpsertInterceptRulePayload,
   UpsertLLMProfilePayload,
   UpsertMCPServerPayload,
@@ -59,8 +62,12 @@ export async function getHealth(): Promise<HealthResponse> {
   return requestJson<HealthResponse>("/api/health");
 }
 
-export async function getEnv(): Promise<EnvInfo> {
-  return requestJson<EnvInfo>("/api/env");
+export async function getEnv(refresh = false): Promise<EnvInfo> {
+  return requestJson<EnvInfo>(refresh ? "/api/env?refresh=1" : "/api/env");
+}
+
+export async function getTokenUsageStats(days = 14): Promise<TokenUsageStats> {
+  return requestJson<TokenUsageStats>(`/api/stats/tokens?days=${days}`);
 }
 
 export async function listTasks(): Promise<Task[]> {
@@ -87,13 +94,15 @@ export async function createTask(payload: CreateTaskPayload): Promise<{ task: Ta
     form.set("auto_start", payload.auto_start === false ? "false" : "true");
     form.set("sample", payload.sampleFile);
 
-    return requestJson<{ task: Task; sample?: Sample }>("/api/tasks", {
+    const res = await requestJson<{ task: Task; sample?: Sample }>("/api/tasks", {
       method: "POST",
       body: form,
     });
+    invalidateCache("dash_tasks");
+    return res;
   }
 
-  return requestJson<{ task: Task; sample?: Sample }>("/api/tasks", {
+  const res = await requestJson<{ task: Task; sample?: Sample }>("/api/tasks", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -103,6 +112,8 @@ export async function createTask(payload: CreateTaskPayload): Promise<{ task: Ta
       auto_start: payload.auto_start !== false,
     }),
   });
+  invalidateCache("dash_tasks");
+  return res;
 }
 
 export async function getTask(taskId: number | string): Promise<Task> {
@@ -111,9 +122,12 @@ export async function getTask(taskId: number | string): Promise<Task> {
 }
 
 export async function deleteTask(taskId: number | string): Promise<{ ok: boolean; deleted_id: number }> {
-  return requestJson<{ ok: boolean; deleted_id: number }>(`/api/tasks/${taskId}`, {
+  const res = await requestJson<{ ok: boolean; deleted_id: number }>(`/api/tasks/${taskId}`, {
     method: "DELETE",
   });
+  invalidateCache("dash_tasks");
+  invalidateCache(`wb_${taskId}`);
+  return res;
 }
 
 export async function getTaskChatHistory(
@@ -144,11 +158,14 @@ export async function controlTask(
   taskId: number | string,
   action: "start" | "pause" | "resume",
 ): Promise<{ ok: boolean; status: string }> {
-  return requestJson<{ ok: boolean; status: string }>(`/api/tasks/${taskId}/control`, {
+  const res = await requestJson<{ ok: boolean; status: string }>(`/api/tasks/${taskId}/control`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ action }),
   });
+  invalidateCache("dash_tasks");
+  invalidateCache(`wb_${taskId}`);
+  return res;
 }
 
 export async function getTaskGraph(taskId: number | string): Promise<GraphOverview> {
@@ -183,13 +200,22 @@ export async function getTaskArtifacts(taskId: number | string): Promise<BuildAr
 export async function getActivityHistory(
   taskId: number | string,
   limit = 200,
-): Promise<{ items: Activity[]; cursor: number }> {
-  const data = await requestJson<{ items: Activity[] | null; cursor: number }>(
-    `/api/tasks/${taskId}/activity/history?limit=${limit}`,
-  );
+  opts?: { tail?: boolean; before?: number },
+): Promise<{ items: Activity[]; cursor: number; has_more?: boolean; oldest_id?: number }> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (opts?.tail) params.set("tail", "1");
+  if (opts?.before && opts.before > 0) params.set("before", String(opts.before));
+  const data = await requestJson<{
+    items: Activity[] | null;
+    cursor: number;
+    has_more?: boolean;
+    oldest_id?: number;
+  }>(`/api/tasks/${taskId}/activity/history?${params.toString()}`);
   return {
     items: data.items ?? [],
     cursor: data.cursor ?? 0,
+    has_more: Boolean(data.has_more),
+    oldest_id: data.oldest_id ?? 0,
   };
 }
 
@@ -214,7 +240,25 @@ export async function steerTaskIntent(
 }
 
 export async function listInterceptPending(taskId: number | string): Promise<InterceptPending[]> {
+  const tid = Number(taskId);
+  if (!tid || tid <= 0) {
+    return listGlobalInterceptPending(0, "pending");
+  }
   const data = await requestJson<{ items: InterceptPending[] | null }>(`/api/tasks/${taskId}/intercept/pending`);
+  return data.items ?? [];
+}
+
+export async function listGlobalInterceptPending(
+  taskId = -1,
+  status = "pending",
+): Promise<InterceptPending[]> {
+  const params = new URLSearchParams();
+  if (taskId >= 0) params.set("task_id", String(taskId));
+  if (status) params.set("status", status);
+  const qs = params.toString();
+  const data = await requestJson<{ items: InterceptPending[] | null }>(
+    `/api/intercept/pending${qs ? `?${qs}` : ""}`,
+  );
   return data.items ?? [];
 }
 
@@ -263,17 +307,21 @@ export async function listMCPServers(): Promise<MCPServer[]> {
 export async function upsertMCPServer(
   payload: UpsertMCPServerPayload,
 ): Promise<{ server: MCPServer; probe_error?: string }> {
-  return requestJson<{ server: MCPServer; probe_error?: string }>("/api/mcp/servers", {
+  const res = await requestJson<{ server: MCPServer; probe_error?: string }>("/api/mcp/servers", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
+  invalidateCache("dash_mcp");
+  return res;
 }
 
 export async function deleteMCPServer(serverId: number): Promise<{ ok: boolean }> {
-  return requestJson<{ ok: boolean }>(`/api/mcp/servers/${serverId}`, {
+  const res = await requestJson<{ ok: boolean }>(`/api/mcp/servers/${serverId}`, {
     method: "DELETE",
   });
+  invalidateCache("dash_mcp");
+  return res;
 }
 
 export async function probeMCPServer(serverId: number): Promise<{ ok: boolean; server: MCPServer; error?: string }> {
@@ -303,19 +351,23 @@ export async function upsertLLMProfile(payload: UpsertLLMProfilePayload): Promis
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
+  invalidateCache("shell_llm");
   return data.profile;
 }
 
 export async function deleteLLMProfile(id: number): Promise<{ ok: boolean }> {
-  return requestJson<{ ok: boolean }>(`/api/llm/profiles/${id}`, {
+  const res = await requestJson<{ ok: boolean }>(`/api/llm/profiles/${id}`, {
     method: "DELETE",
   });
+  invalidateCache("shell_llm");
+  return res;
 }
 
 export async function activateLLMProfile(id: number): Promise<LLMProfile> {
   const data = await requestJson<{ profile: LLMProfile }>(`/api/llm/profiles/${id}/activate`, {
     method: "POST",
   });
+  invalidateCache("shell_llm");
   return data.profile;
 }
 
@@ -336,6 +388,7 @@ export async function updateSettings(settings: AppSettings): Promise<AppSettings
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(settings),
   });
+  invalidateCache("settings");
   return data.settings;
 }
 
@@ -344,11 +397,14 @@ export async function getSystemDeps(): Promise<DepsReport> {
 }
 
 export async function repairSystemDep(id: string): Promise<RepairDepResult> {
-  return requestJson<RepairDepResult>("/api/system/deps/repair", {
+  const res = await requestJson<RepairDepResult>("/api/system/deps/repair", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ id }),
   });
+  invalidateCache("env");
+  invalidateCache("deps");
+  return res;
 }
 
 export async function getClaudeCodeStatus(): Promise<ClaudeCodeStatus> {
@@ -363,14 +419,17 @@ export async function testClaudeCodeConnection(): Promise<TestClaudeCodeResult> 
 
 export async function getClaudeCodeThread(
   taskId?: number | string,
-): Promise<{ messages: CommanderMessage[]; busy: boolean }> {
+): Promise<{ messages: CommanderMessage[]; busy: boolean; live?: LiveChatSnapshot | null }> {
   const qs = taskId && Number(taskId) > 0 ? `?task_id=${Number(taskId)}` : "";
-  const data = await requestJson<{ messages: CommanderMessage[] | null; busy?: boolean }>(
-    `/api/claude-code/messages${qs}`,
-  );
+  const data = await requestJson<{
+    messages: CommanderMessage[] | null;
+    busy?: boolean;
+    live?: LiveChatSnapshot | null;
+  }>(`/api/claude-code/messages${qs}`);
   return {
     messages: data.messages ?? [],
     busy: Boolean(data.busy),
+    live: data.live ?? null,
   };
 }
 

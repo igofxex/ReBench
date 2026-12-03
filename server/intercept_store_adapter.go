@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"rebench/agent"
 	"rebench/db"
 	"rebench/guard"
 )
@@ -15,8 +16,9 @@ import (
 // InterceptStoreAdapter bridges guard.InterceptStore and guard.PendingNotifier
 // to PostgreSQL persistence (*db.DB) and single-source SSE emission.
 type InterceptStoreAdapter struct {
-	DB   *db.DB
-	Emit func(ctx context.Context, a db.Activity) db.Activity
+	DB          *db.DB
+	Emit        func(ctx context.Context, a db.Activity) db.Activity
+	Broadcaster *Broadcaster
 }
 
 var (
@@ -121,6 +123,20 @@ func (a *InterceptStoreAdapter) NotifyInterceptRequest(
 	input json.RawMessage,
 	dec guard.Decision,
 ) {
+	summary := fmt.Sprintf("Approval required (#%d) for %s: %s", pendingID, toolName, dec.Reason)
+	if dec.Reason == "" {
+		summary = fmt.Sprintf("Approval required (#%d) for %s", pendingID, toolName)
+	}
+	if a.Broadcaster != nil {
+		a.Broadcaster.PublishStream(taskID, agent.StreamProgress{
+			TaskID:  taskID,
+			Worker:  worker,
+			Kind:    "intercept_request",
+			Tool:    toolName,
+			Summary: summary,
+			Detail:  string(input),
+		})
+	}
 	if a.Emit == nil || taskID <= 0 {
 		return
 	}
@@ -130,10 +146,6 @@ func (a *InterceptStoreAdapter) NotifyInterceptRequest(
 		"reason":     dec.Reason,
 		"tool_name":  toolName,
 	})
-	summary := fmt.Sprintf("Approval required (#%d) for %s: %s", pendingID, toolName, dec.Reason)
-	if dec.Reason == "" {
-		summary = fmt.Sprintf("Approval required (#%d) for %s", pendingID, toolName)
-	}
 	a.Emit(ctx, db.Activity{
 		TaskID:   taskID,
 		NodeID:   intentID,

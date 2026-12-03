@@ -64,6 +64,7 @@ func (c *ClaudeCodeAgent) Chat(
 		runDir = ensureTaskDir(c.cfg.WorkDir, taskID)
 		samplesDir = ensureSamplesDir(c.cfg.WorkDir, taskID)
 		configureGuardSamplesDir(c.cfg.Guard, samplesDir)
+		configureGuardWorkDir(c.cfg.Guard, c.cfg.WorkDir)
 		loaded, err := c.cfg.DB.GraphOverview(ctx, taskID)
 		if err != nil {
 			return "", fmt.Errorf("claudecode: load graph overview: %w", err)
@@ -75,6 +76,7 @@ func (c *ClaudeCodeAgent) Chat(
 		if base == "" {
 			base = "."
 		}
+		configureGuardWorkDir(c.cfg.Guard, base)
 		runDir = filepath.Join(base, "commander")
 		_ = os.MkdirAll(runDir, 0o755)
 		allTasks, _ = c.cfg.DB.ListTasks(ctx)
@@ -90,6 +92,7 @@ func (c *ClaudeCodeAgent) Chat(
 		UseDocker:  c.cfg.UseDocker,
 		TaskID:     taskID,
 		Worker:     "claudecode",
+		WorkDir:    c.cfg.WorkDir,
 		RunDir:     runDir,
 		SamplesDir: samplesDir,
 		Callbacks:  c.cb,
@@ -113,7 +116,7 @@ func (c *ClaudeCodeAgent) Chat(
 	userPrompt := buildClaudeCodeUserPrompt(taskID, ov, hasOV, message)
 
 	wrappedEmit := func(a db.Activity) {
-		if emit == nil || taskID <= 0 {
+		if emit == nil {
 			return
 		}
 		a.TaskID = taskID
@@ -124,28 +127,30 @@ func (c *ClaudeCodeAgent) Chat(
 	}
 
 	maxTurns := c.cfg.MaxTurns
-	if maxTurns <= 0 || maxTurns > 8 {
-		maxTurns = 8
+	if maxTurns <= 0 || maxTurns > 60 {
+		maxTurns = 60
 	}
 	runTimeout := c.cfg.RunTimeout
-	if runTimeout <= 0 || runTimeout > 90*time.Second {
-		runTimeout = 90 * time.Second
+	if runTimeout <= 0 || runTimeout > 300*time.Second {
+		runTimeout = 300 * time.Second
 	}
 
 	res, runErr := RunLoop(ctx, RunOptions{
-		TaskID:     taskID,
-		Worker:     "claudecode",
-		RunDir:     runDir,
-		Model:      c.cfg.Model,
-		System:     sysPrompt,
-		History:    history,
-		UserPrompt: userPrompt,
-		MaxTurns:   maxTurns,
-		RunTimeout: runTimeout,
-		Provider:   c.cfg.Provider,
-		Tools:      allTools,
-		Guard:      c.cfg.Guard,
-		Emit:       wrappedEmit,
+		TaskID:      taskID,
+		Worker:      "claudecode",
+		RunDir:      runDir,
+		Model:       c.cfg.Model,
+		System:      sysPrompt,
+		History:     history,
+		UserPrompt:  userPrompt,
+		MaxTurns:    maxTurns,
+		RunTimeout:  runTimeout,
+		Provider:    c.cfg.Provider,
+		Tools:       allTools,
+		Guard:       c.cfg.Guard,
+		Emit:        wrappedEmit,
+		OnStream:    c.cb.OnStream,
+		RecordUsage: c.cb.RecordUsage,
 	})
 	return res.FinalText, runErr
 }

@@ -66,8 +66,8 @@ func main() {
 	flag.StringVar(&uiDir, "ui-dir", uiDirDefault, "Static frontend directory (defaults to embedded UI if absent)")
 	flag.BoolVar(&useDocker, "docker", true, "Use Docker sandbox when available")
 	flag.StringVar(&model, "model", modelDefault, "Default LLM model override")
-	flag.IntVar(&maxTurns, "max-turns", 24, "Default worker max turns per intent")
-	flag.DurationVar(&runTimeout, "run-timeout", 180*time.Second, "Default worker run timeout per intent")
+	flag.IntVar(&maxTurns, "max-turns", 200, "Default worker max turns per intent")
+	flag.DurationVar(&runTimeout, "run-timeout", 900*time.Second, "Default worker run timeout per intent")
 	flag.BoolVar(&openBrowser, "open", doubleClicked, "Open web UI in default browser on startup")
 	flag.Parse()
 
@@ -97,8 +97,11 @@ func main() {
 	if err := database.SeedDefaultLLMProfileFromEnv(initCtx); err != nil {
 		log.Printf("[rebench] seed default llm profile: %v", err)
 	}
+	if err := database.BackfillTokenUsageFromActivity(initCtx); err != nil {
+		log.Printf("[rebench] backfill token usage: %v", err)
+	}
 
-	envReport := sandbox.InspectEnv(initCtx)
+	envReport := sandbox.InspectEnvCached(initCtx)
 	effectiveDocker := useDocker && envReport.DockerAvailable
 	log.Printf("[rebench] os=%s arch=%s docker_available=%v use_docker=%v",
 		envReport.OS, envReport.Arch, envReport.DockerAvailable, effectiveDocker)
@@ -112,26 +115,38 @@ func main() {
 		mcpMgr.ProbeAll(pCtx)
 	}()
 
-	adapter := &server.InterceptStoreAdapter{DB: database}
+	adapter := &server.InterceptStoreAdapter{DB: database, Broadcaster: broadcaster}
 	ic := guard.NewInterceptor(adapter, adapter)
+	ic.SetWorkDir(absWorkDir)
+	unlimitedTurns := false
 	if appSettings, stErr := database.GetAppSettings(initCtx); stErr == nil {
 		ic.SetPermissionMode(appSettings.PermissionMode)
+		unlimitedTurns = appSettings.UnlimitedTurns
+		if appSettings.MaxTurns > 0 {
+			maxTurns = appSettings.MaxTurns
+		} else if appSettings.UnlimitedTurns {
+			maxTurns = 0
+		}
+		if appSettings.RunTimeoutSec > 0 {
+			runTimeout = time.Duration(appSettings.RunTimeoutSec) * time.Second
+		}
 	}
 	g := guard.NewWithInterceptor(ic)
 
 	envProvider := agent.NewProviderFromEnv()
 	provider := agent.NewDynamicProvider(database, envProvider)
 	cfg := agent.AgentConfig{
-		DB:         database,
-		WorkDir:    absWorkDir,
-		PTY:        ptyMgr,
-		Guard:      g,
-		MCP:        mcpMgr,
-		UseDocker:  effectiveDocker,
-		Provider:   provider,
-		Model:      model,
-		MaxTurns:   maxTurns,
-		RunTimeout: runTimeout,
+		DB:             database,
+		WorkDir:        absWorkDir,
+		PTY:            ptyMgr,
+		Guard:          g,
+		MCP:            mcpMgr,
+		UseDocker:      effectiveDocker,
+		Provider:       provider,
+		Model:          model,
+		MaxTurns:       maxTurns,
+		UnlimitedTurns: unlimitedTurns,
+		RunTimeout:     runTimeout,
 	}
 
 	engine := server.NewEngine(database, broadcaster, ptyMgr, g, ic, cfg)

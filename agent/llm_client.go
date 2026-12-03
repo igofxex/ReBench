@@ -218,7 +218,7 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req LLMRequest, onEvent fun
 	}
 	callsByIdx := map[int]*pendingCall{}
 	var thinkingBuf, textBuf strings.Builder
-	var inputToks, outputToks int
+	var inputToks, outputToks, cacheHitToks, cacheMissToks int
 	var stopReason string
 
 	emit := func(ev StreamEvent) {
@@ -256,15 +256,42 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req LLMRequest, onEvent fun
 							FinishReason string `json:"finish_reason"`
 						} `json:"choices"`
 						Usage *struct {
-							PromptTokens     int `json:"prompt_tokens"`
-							CompletionTokens int `json:"completion_tokens"`
+							PromptTokens          int `json:"prompt_tokens"`
+							CompletionTokens      int `json:"completion_tokens"`
+							PromptCacheHitTokens  int `json:"prompt_cache_hit_tokens"`
+							PromptCacheMissTokens int `json:"prompt_cache_miss_tokens"`
+							PromptTokensDetails   *struct {
+								CachedTokens int `json:"cached_tokens"`
+							} `json:"prompt_tokens_details"`
 						} `json:"usage"`
 					}
 					if json.Unmarshal([]byte(data), &chunk) == nil {
 						if chunk.Usage != nil {
 							inputToks = chunk.Usage.PromptTokens
 							outputToks = chunk.Usage.CompletionTokens
-							emit(StreamEvent{Kind: "usage", InputTokens: inputToks, OutputTokens: outputToks})
+							hit := chunk.Usage.PromptCacheHitTokens
+							if hit <= 0 && chunk.Usage.PromptTokensDetails != nil {
+								hit = chunk.Usage.PromptTokensDetails.CachedTokens
+							}
+							if hit > inputToks && inputToks > 0 {
+								hit = inputToks
+							}
+							miss := inputToks - hit
+							if chunk.Usage.PromptCacheMissTokens > 0 && chunk.Usage.PromptCacheHitTokens > 0 {
+								miss = chunk.Usage.PromptCacheMissTokens
+							}
+							if miss < 0 {
+								miss = 0
+							}
+							cacheHitToks = hit
+							cacheMissToks = miss
+							emit(StreamEvent{
+								Kind:            "usage",
+								InputTokens:     inputToks,
+								OutputTokens:    outputToks,
+								CacheHitTokens:  cacheHitToks,
+								CacheMissTokens: cacheMissToks,
+							})
 						}
 						for _, ch := range chunk.Choices {
 							if ch.FinishReason != "" {
@@ -346,12 +373,14 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req LLMRequest, onEvent fun
 	emit(StreamEvent{Kind: "done"})
 
 	return &LLMResponse{
-		Thinking:     thinkingBuf.String(),
-		Text:         textBuf.String(),
-		ToolCalls:    toolCalls,
-		InputTokens:  inputToks,
-		OutputTokens: outputToks,
-		StopReason:   stopReason,
+		Thinking:        thinkingBuf.String(),
+		Text:            textBuf.String(),
+		ToolCalls:       toolCalls,
+		InputTokens:     inputToks,
+		OutputTokens:    outputToks,
+		CacheHitTokens:  cacheHitToks,
+		CacheMissTokens: cacheMissToks,
+		StopReason:      stopReason,
 	}, nil
 }
 
@@ -530,7 +559,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req LLMRequest, onEvent 
 	blocks := map[int]*activeBlock{}
 	var toolCalls []ToolCall
 	var thinkingBuf, textBuf strings.Builder
-	var inputToks, outputToks int
+	var inputToks, outputToks, cacheHitToks, cacheMissToks int
 	var stopReason string
 
 	emit := func(ev StreamEvent) {
@@ -556,7 +585,9 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req LLMRequest, onEvent 
 						Index   int    `json:"index"`
 						Message *struct {
 							Usage struct {
-								InputTokens int `json:"input_tokens"`
+								InputTokens              int `json:"input_tokens"`
+								CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+								CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 							} `json:"usage"`
 						} `json:"message"`
 						ContentBlock *struct {
@@ -572,7 +603,10 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req LLMRequest, onEvent 
 							StopReason  string `json:"stop_reason"`
 						} `json:"delta"`
 						Usage *struct {
-							OutputTokens int `json:"output_tokens"`
+							InputTokens              int `json:"input_tokens"`
+							OutputTokens             int `json:"output_tokens"`
+							CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+							CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 						} `json:"usage"`
 						Error *struct {
 							Type    string `json:"type"`
@@ -591,8 +625,17 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req LLMRequest, onEvent 
 							}
 						case "message_start":
 							if evData.Message != nil {
-								inputToks = evData.Message.Usage.InputTokens
-								emit(StreamEvent{Kind: "usage", InputTokens: inputToks, OutputTokens: outputToks})
+								u := evData.Message.Usage
+								cacheHitToks = u.CacheReadInputTokens
+								cacheMissToks = u.InputTokens + u.CacheCreationInputTokens
+								inputToks = cacheHitToks + cacheMissToks
+								emit(StreamEvent{
+									Kind:            "usage",
+									InputTokens:     inputToks,
+									OutputTokens:    outputToks,
+									CacheHitTokens:  cacheHitToks,
+									CacheMissTokens: cacheMissToks,
+								})
 							}
 						case "content_block_start":
 							if evData.ContentBlock != nil {
@@ -648,7 +691,18 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req LLMRequest, onEvent 
 							}
 							if evData.Usage != nil {
 								outputToks = evData.Usage.OutputTokens
-								emit(StreamEvent{Kind: "usage", InputTokens: inputToks, OutputTokens: outputToks})
+								if evData.Usage.InputTokens > 0 || evData.Usage.CacheReadInputTokens > 0 || evData.Usage.CacheCreationInputTokens > 0 {
+									cacheHitToks = evData.Usage.CacheReadInputTokens
+									cacheMissToks = evData.Usage.InputTokens + evData.Usage.CacheCreationInputTokens
+									inputToks = cacheHitToks + cacheMissToks
+								}
+								emit(StreamEvent{
+									Kind:            "usage",
+									InputTokens:     inputToks,
+									OutputTokens:    outputToks,
+									CacheHitTokens:  cacheHitToks,
+									CacheMissTokens: cacheMissToks,
+								})
 							}
 						}
 					}
@@ -666,12 +720,14 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req LLMRequest, onEvent 
 	emit(StreamEvent{Kind: "done"})
 
 	return &LLMResponse{
-		Thinking:     thinkingBuf.String(),
-		Text:         textBuf.String(),
-		ToolCalls:    toolCalls,
-		InputTokens:  inputToks,
-		OutputTokens: outputToks,
-		StopReason:   stopReason,
+		Thinking:        thinkingBuf.String(),
+		Text:            textBuf.String(),
+		ToolCalls:       toolCalls,
+		InputTokens:     inputToks,
+		OutputTokens:    outputToks,
+		CacheHitTokens:  cacheHitToks,
+		CacheMissTokens: cacheMissToks,
+		StopReason:      stopReason,
 	}, nil
 }
 
