@@ -266,7 +266,6 @@ export function TokenUsageCard({
                   const missPct = (d.cache_miss_tokens / denom) * 100;
                   const outPct = (d.output_tokens / denom) * 100;
                   const isHovered = hoveredIdx === idx;
-                  const showTooltipLeft = idx > daily.length * 0.65;
 
                   return (
                     <div
@@ -276,7 +275,9 @@ export function TokenUsageCard({
                       onFocus={() => setHoveredIdx(idx)}
                       onBlur={() => setHoveredIdx(null)}
                       tabIndex={0}
-                      className="group relative z-10 flex h-full flex-1 flex-col items-center justify-end cursor-pointer focus:outline-none"
+                      className={`group relative flex h-full flex-1 flex-col items-center justify-end cursor-pointer focus:outline-none ${
+                        isHovered ? "z-30" : "z-10"
+                      }`}
                     >
                       {/* Hover highlight backdrop */}
                       <div
@@ -284,47 +285,6 @@ export function TokenUsageCard({
                           isHovered ? "bg-violet-500/10" : ""
                         }`}
                       />
-
-                      {/* Floating Tooltip on Hover */}
-                      {isHovered && hoveredDay && (
-                        <div
-                          className={`pointer-events-none absolute -top-2 z-30 w-52 rounded-lg border border-border bg-popover p-2.5 text-popover-foreground shadow-lg font-mono text-[11px] space-y-1 ${
-                            showTooltipLeft ? "right-0" : "left-0"
-                          }`}
-                        >
-                          <div className="flex items-center justify-between border-b border-border pb-1 font-semibold">
-                            <span>{d.date}</span>
-                            <span className="text-muted-foreground">
-                              {d.requests} {t("dash.tokens.requests")}
-                            </span>
-                          </div>
-                          <div className="flex items-center justify-between font-bold">
-                            <span>Total</span>
-                            <span>{formatExact(barTotal)}</span>
-                          </div>
-                          <div className="flex items-center justify-between">
-                            <span className="inline-flex items-center gap-1.5">
-                              <span className="h-2 w-2 rounded-xs bg-[#5b21b6]" />
-                              {t("dash.tokens.cacheHit")}
-                            </span>
-                            <span>{formatExact(d.cache_hit_tokens)}</span>
-                          </div>
-                          <div className="flex items-center justify-between">
-                            <span className="inline-flex items-center gap-1.5">
-                              <span className="h-2 w-2 rounded-xs bg-[#c4b5fd]" />
-                              {t("dash.tokens.cacheMiss")}
-                            </span>
-                            <span>{formatExact(d.cache_miss_tokens)}</span>
-                          </div>
-                          <div className="flex items-center justify-between">
-                            <span className="inline-flex items-center gap-1.5">
-                              <span className="h-2 w-2 rounded-xs bg-[#facc15]" />
-                              {t("dash.tokens.output")}
-                            </span>
-                            <span>{formatExact(d.output_tokens)}</span>
-                          </div>
-                        </div>
-                      )}
 
                       {/* Stacked Bar Column (Bottom->Top: Dark Purple Hit, Light Purple Miss, Yellow Output) */}
                       <div
@@ -360,6 +320,62 @@ export function TokenUsageCard({
                   );
                 })}
               </div>
+
+              {/* Floating Tooltip rendered in top overlay layer above all bars */}
+              {hoveredIdx !== null && hoveredDay && (() => {
+                const segSum =
+                  hoveredDay.cache_hit_tokens + hoveredDay.cache_miss_tokens + hoveredDay.output_tokens;
+                const barTotal = Math.max(hoveredDay.total_tokens, segSum);
+                const centerPct = ((hoveredIdx + 0.5) / daily.length) * 100;
+                const alignClass =
+                  hoveredIdx <= 1
+                    ? "left-3"
+                    : hoveredIdx >= daily.length - 2
+                      ? "right-3"
+                      : "-translate-x-1/2";
+                const posStyle =
+                  hoveredIdx <= 1 || hoveredIdx >= daily.length - 2
+                    ? undefined
+                    : { left: `${centerPct}%` };
+                return (
+                  <div
+                    style={posStyle}
+                    className={`pointer-events-none absolute -top-2 z-50 w-52 rounded-lg border border-border bg-popover p-2.5 text-popover-foreground shadow-xl font-mono text-[11px] space-y-1 ${alignClass}`}
+                  >
+                    <div className="flex items-center justify-between border-b border-border pb-1 font-semibold">
+                      <span>{hoveredDay.date}</span>
+                      <span className="text-muted-foreground">
+                        {hoveredDay.requests} {t("dash.tokens.requests")}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between font-bold">
+                      <span>Total</span>
+                      <span>{formatExact(barTotal)}</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="h-2 w-2 rounded-xs bg-[#5b21b6]" />
+                        {t("dash.tokens.cacheHit")}
+                      </span>
+                      <span>{formatExact(hoveredDay.cache_hit_tokens)}</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="h-2 w-2 rounded-xs bg-[#c4b5fd]" />
+                        {t("dash.tokens.cacheMiss")}
+                      </span>
+                      <span>{formatExact(hoveredDay.cache_miss_tokens)}</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="h-2 w-2 rounded-xs bg-[#facc15]" />
+                        {t("dash.tokens.output")}
+                      </span>
+                      <span>{formatExact(hoveredDay.output_tokens)}</span>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* X-axis Date Labels */}
               <div className="mt-1.5 flex items-center gap-1.5 sm:gap-2 px-3 font-mono text-[10px] text-muted-foreground">
