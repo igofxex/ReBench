@@ -29,6 +29,10 @@ web/out/
 !db/schema.sql
 *.dump
 *.bak
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
 
 # Local secrets & configuration overrides
 .env
