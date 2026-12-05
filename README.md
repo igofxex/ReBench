@@ -1,4 +1,4 @@
-# ReBench<picture><img align="right" src="./assets/readme/mascot.png" width="30%" alt="ReBench Mascot" /></picture>
+# ReBench<picture><img align="right" src="./assets/readme/mascot.png" width="27%" alt="ReBench Mascot" /></picture>
 
 **让多 Agent 协同逆向分析，可控、可审计、可交付。**
 
