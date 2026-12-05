@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="150" height="20" role="img" aria-label="Next.js: 15 · TypeScript">
+  <title>Next.js: 15 · TypeScript</title>
+  <g shape-rendering="crispEdges">
+    <rect width="54" height="20" fill="#555"/>
+    <rect x="54" width="96" height="20" fill="#3178c6"/>
+  </g>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" text-rendering="geometricPrecision" font-size="11">
+    <text x="27" y="14">Next.js</text>
+    <text x="102" y="14">15 · TypeScript</text>
+  </g>
+</svg>

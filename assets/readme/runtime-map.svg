@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="460" viewBox="0 0 1200 460" role="img" aria-labelledby="map-title map-desc">
+  <title id="map-title">ReBench 架构与运行链路</title>
+  <desc id="map-desc">任务从指挥面与双图状态出发，经 Planner 调度与 Guard 安全拦截，分发至隔离 Worker、GDB PTY、Docker 沙箱与 MCP 工具，最终通过 SSE 与报告工坊实时交付。</desc>
+
+  <defs>
+    <linearGradient id="map-rule" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="0.52" stop-color="#6366f1"/>
+      <stop offset="1" stop-color="#a855f7"/>
+    </linearGradient>
+    <linearGradient id="deliver-border" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="0.5" stop-color="#6366f1"/>
+      <stop offset="1" stop-color="#a855f7"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+      .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="460" rx="28" fill="#f6f9fd"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="458.5" rx="27.25" fill="none" stroke="#cbd8e8" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <g transform="translate(48 46)">
+    <text class="mono" x="0" y="0" fill="#6e819b" font-size="12.5" letter-spacing="2">ARCHITECTURE MAP · DUAL-GRAPH &amp; ISOLATED EXECUTION</text>
+    <text class="sans" x="0" y="42" fill="#14223a" font-size="32" font-weight="700">一条分析任务如何穿过 ReBench</text>
+    <text class="sans" x="0" y="72" fill="#63758e" font-size="15.5">规划控制面与无状态执行池解耦，所有高危工具调用均经 Guard 审计，结论与 Trace 实时流式落库。</text>
+  </g>
+  <rect x="48" y="134" width="1104" height="2.5" rx="1.25" fill="url(#map-rule)" opacity="0.55"/>
+
+  <!-- Connection labels & arrows (60px wide gaps: 274..334, 566..626, 858..918) -->
+  <g class="mono" fill="#7c8ca2" font-size="9.5" letter-spacing="0.8" text-anchor="middle">
+    <text x="304" y="276">PLAN</text>
+    <text x="596" y="276">EXEC</text>
+    <text x="888" y="276">STREAM</text>
+  </g>
+  <g stroke="#94a3b8" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M280 290 H328 M322 284 L329 290 L322 296"/>
+    <path d="M572 290 H620 M614 284 L621 290 L614 296"/>
+    <path d="M864 290 H912 M906 284 L913 290 L906 296"/>
+  </g>
+
+  <!-- Column 1: Command & State (x=48, w=226, right=274) -->
+  <g transform="translate(48 156)">
+    <text class="mono" x="0" y="12" fill="#526581" font-size="11" font-weight="600" letter-spacing="1.1">01 · COMMAND &amp; STATE</text>
+
+    <rect x="0" y="24" width="226" height="72" rx="14" fill="#ffffff" stroke="#d5e1ef" stroke-width="1.4"/>
+    <circle cx="20" cy="48" r="5" fill="#0ea5e9"/>
+    <text class="sans" x="34" y="53" fill="#0f172a" font-size="15" font-weight="650">WebUI / CLI 入口</text>
+    <text class="sans" x="16" y="76" fill="#64748b" font-size="12.5">目标样本、约束与任务调度</text>
+
+    <rect x="0" y="108" width="226" height="72" rx="14" fill="#ffffff" stroke="#d5e1ef" stroke-width="1.4"/>
+    <circle cx="20" cy="132" r="5" fill="#6366f1"/>
+    <text class="sans" x="34" y="137" fill="#0f172a" font-size="15" font-weight="650">MainAgent / Claude Code</text>
+    <text class="sans" x="16" y="160" fill="#64748b" font-size="12.5">/commander 交互式指挥台</text>
+
+    <rect x="0" y="192" width="226" height="76" rx="14" fill="#ffffff" stroke="#d5e1ef" stroke-width="1.4"/>
+    <circle cx="20" cy="216" r="5" fill="#3b82f6"/>
+    <text class="sans" x="34" y="221" fill="#0f172a" font-size="15" font-weight="650">PostgreSQL 16 双图</text>
+    <text class="mono" x="16" y="245" fill="#64748b" font-size="11.5">goals · intents · facts</text>
+  </g>
+
+  <!-- Column 2: Orchestrate & Guard (x=334, w=232, right=566) -->
+  <g transform="translate(334 156)">
+    <text class="mono" x="0" y="12" fill="#526581" font-size="11" font-weight="600" letter-spacing="1.1">02 · PLANNER &amp; GUARD</text>
+
+    <rect x="0" y="24" width="232" height="114" rx="16" fill="#eef4ff" stroke="#93c5fd" stroke-width="1.6"/>
+    <rect x="16" y="40" width="76" height="20" rx="10" fill="#dbeafe"/>
+    <text class="mono" x="54" y="54" fill="#1d4ed8" font-size="10.5" font-weight="600" text-anchor="middle">DUAL-GRAPH</text>
+    <text class="sans" x="16" y="84" fill="#0f172a" font-size="16" font-weight="700">Planner 事件驱动规划</text>
+    <text class="sans" x="16" y="106" fill="#475569" font-size="12.5">评估符号覆盖率与前置依赖</text>
+    <text class="mono" x="16" y="125" fill="#334155" font-size="11.5">add_intent / prove_goal</text>
+
+    <rect x="0" y="152" width="232" height="116" rx="16" fill="#fff8f1" stroke="#fdba74" stroke-width="1.6"/>
+    <rect x="16" y="168" width="84" height="20" rx="10" fill="#ffedd5"/>
+    <text class="mono" x="58" y="182" fill="#c2410c" font-size="10.5" font-weight="600" text-anchor="middle">SAFETY GATE</text>
+    <text class="sans" x="16" y="212" fill="#0f172a" font-size="16" font-weight="700">Guard 三级权限与红线</text>
+    <text class="mono" x="16" y="234" fill="#7c2d12" font-size="11.5">full_auto · balanced · strict</text>
+    <text class="sans" x="16" y="254" fill="#78350f" font-size="12.5">Pre/PostToolUse 拦截审计</text>
+  </g>
+
+  <!-- Column 3: Isolated Execution (x=626, w=232, right=858) -->
+  <g transform="translate(626 156)">
+    <text class="mono" x="0" y="12" fill="#526581" font-size="11" font-weight="600" letter-spacing="1.1">03 · ISOLATED EXECUTION</text>
+
+    <rect x="0" y="24" width="232" height="72" rx="14" fill="#ffffff" stroke="#d5e1ef" stroke-width="1.4"/>
+    <circle cx="20" cy="48" r="5" fill="#8b5cf6"/>
+    <text class="sans" x="34" y="53" fill="#0f172a" font-size="15" font-weight="650">无状态 Worker 执行池</text>
+    <text class="mono" x="16" y="76" fill="#64748b" font-size="11.5">独立工作区 i&lt;intent_id&gt;</text>
+
+    <rect x="0" y="108" width="232" height="72" rx="14" fill="#ffffff" stroke="#d5e1ef" stroke-width="1.4"/>
+    <circle cx="20" cy="132" r="5" fill="#10b981"/>
+    <text class="sans" x="34" y="137" fill="#0f172a" font-size="15" font-weight="650">沙箱与 GDB PTY 调试</text>
+    <text class="sans" x="16" y="160" fill="#64748b" font-size="12.5">Docker / WSL2 · 差分验证</text>
+
+    <rect x="0" y="192" width="232" height="76" rx="14" fill="#ffffff" stroke="#d5e1ef" stroke-width="1.4"/>
+    <circle cx="20" cy="216" r="5" fill="#ec4899"/>
+    <text class="sans" x="34" y="221" fill="#0f172a" font-size="15" font-weight="650">MCP 多协议工具桥</text>
+    <text class="mono" x="16" y="245" fill="#64748b" font-size="11.5">stdio / HTTP / SSE · IDA</text>
+  </g>
+
+  <!-- Column 4: Streaming & Delivery (x=918, w=234, right=1152) -->
+  <g transform="translate(918 156)">
+    <text class="mono" x="0" y="12" fill="#526581" font-size="11" font-weight="600" letter-spacing="1.1">04 · STREAM &amp; DELIVERY</text>
+
+    <rect x="0" y="24" width="234" height="114" rx="16" fill="#ffffff" stroke="url(#deliver-border)" stroke-width="1.8"/>
+    <rect x="16" y="40" width="82" height="20" rx="10" fill="#f3e8ff"/>
+    <text class="mono" x="57" y="54" fill="#7e22ce" font-size="10.5" font-weight="600" text-anchor="middle">LIVE STREAM</text>
+    <text class="sans" x="16" y="84" fill="#0f172a" font-size="16" font-weight="700">SSE 实时流与游标回放</text>
+    <text class="sans" x="16" y="106" fill="#475569" font-size="12.5">实时追踪思考链、工具输入输出</text>
+    <text class="sans" x="16" y="124" fill="#475569" font-size="12.5">与分模型 Token 消耗统计</text>
+
+    <rect x="0" y="152" width="234" height="116" rx="16" fill="#ffffff" stroke="url(#deliver-border)" stroke-width="1.8"/>
+    <rect x="16" y="168" width="94" height="20" rx="10" fill="#e0f2fe"/>
+    <text class="mono" x="63" y="182" fill="#0369a1" font-size="10.5" font-weight="600" text-anchor="middle">WEBUI EMBED</text>
+    <text class="sans" x="16" y="212" fill="#0f172a" font-size="16" font-weight="700">单文件内嵌工作台</text>
+    <text class="sans" x="16" y="234" fill="#475569" font-size="12.5">Next.js 15 中英双语面板</text>
+    <text class="mono" x="16" y="254" fill="#334155" font-size="11.5">/tasks/detail · /tasks/report</text>
+  </g>
+</svg>
