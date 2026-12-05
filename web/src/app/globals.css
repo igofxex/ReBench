@@ -138,15 +138,13 @@
   }
 }
 
-/* Smooth ARTEX-like entrance & accordion transitions */
+/* Smooth entrance transitions (opacity-only so position:fixed modals keep viewport containing block) */
 @keyframes rbFadeSlideIn {
   from {
     opacity: 0;
-    transform: translateY(6px);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
   }
 }
 

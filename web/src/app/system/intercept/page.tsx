@@ -18,6 +18,7 @@ import { deleteInterceptRule, getSettings, listInterceptRules, updateSettings, u
 import { useI18n } from "@/lib/i18n";
 import type { AppSettings, InterceptRule } from "@/lib/types";
 import { StatusBadge } from "@/components/status-badge";
+import { ModalPortal } from "@/components/modal-portal";
 
 export default function InterceptRulesPage() {
   const { t } = useI18n();
@@ -402,8 +403,9 @@ export default function InterceptRulesPage() {
 
       {/* Add / Edit Modal */}
       {formOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-lg rounded-xl border border-border bg-card p-5 text-card-foreground shadow-xl">
+        <ModalPortal>
+          <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/60 p-4 backdrop-blur-xs">
+            <div className="my-auto max-h-[calc(100vh-2rem)] w-full max-w-lg overflow-y-auto rounded-xl border border-border bg-card p-5 text-card-foreground shadow-xl">
             <div className="mb-4 flex items-center justify-between border-b border-border pb-3">
               <h2 className="text-base font-semibold">
                 {editingId ? t("guard.editRule") : t("guard.addRule")}
@@ -541,6 +543,7 @@ export default function InterceptRulesPage() {
             </form>
           </div>
         </div>
+        </ModalPortal>
       )}
     </div>
   );

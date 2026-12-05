@@ -64,15 +64,19 @@ func (d *DynamicProvider) HasActiveLLM(ctx context.Context) bool {
 	return d.Fallback != nil
 }
 
-// BuildProviderFromProfile constructs an OpenAI or Anthropic streaming provider from a DB profile.
+// BuildProviderFromProfile constructs an OpenAI Chat Completions, OpenAI Responses, or Anthropic streaming provider from a DB profile.
 func BuildProviderFromProfile(p db.LLMProfile) (LLMProvider, error) {
 	if strings.TrimSpace(p.APIKey) == "" {
 		return nil, fmt.Errorf("API Key is empty")
 	}
-	if strings.EqualFold(p.Provider, "anthropic") {
+	switch db.NormalizeLLMProvider(p.Provider) {
+	case "anthropic":
 		return NewAnthropicProvider(p.APIKey, p.BaseURL, p.Model), nil
+	case "openai_responses":
+		return NewOpenAIResponsesProvider(p.APIKey, p.BaseURL, p.Model), nil
+	default:
+		return NewOpenAIProvider(p.APIKey, p.BaseURL, p.Model), nil
 	}
-	return NewOpenAIProvider(p.APIKey, p.BaseURL, p.Model), nil
 }
 
 // TestLLMProfile verifies live connectivity to a profile using a minimal single-turn probe.
@@ -86,7 +90,7 @@ func TestLLMProfile(ctx context.Context, p db.LLMProfile) (string, time.Duration
 	start := time.Now()
 	resp, err := prov.Stream(tctx, LLMRequest{
 		Model:     p.Model,
-		MaxTokens: 16,
+		MaxTokens: 128,
 		Messages:  []Message{{Role: "user", Content: "Reply with exactly: OK"}},
 	}, nil)
 	elapsed := time.Since(start)

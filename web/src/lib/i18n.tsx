@@ -271,7 +271,7 @@ const zhDict = {
 
   // LLM Config Page
   "llm.title": "LLM 模型配置",
-  "llm.desc": "图形化管理 OpenAI / Anthropic 兼容模型端点，支持一键预设、连通性测试与热切换，无需手改配置文件。",
+  "llm.desc": "图形化管理 OpenAI Chat / OpenAI Responses / Anthropic 兼容模型端点，支持一键预设、连通性测试与热切换，无需手改配置文件。",
   "llm.addProfile": "新增模型配置",
   "llm.editProfile": "编辑模型配置",
   "llm.presetsTitle": "快速预设模板",
@@ -744,7 +744,7 @@ const enDict: Record<TranslationKey, string> = {
 
   // LLM Config Page
   "llm.title": "LLM Configuration",
-  "llm.desc": "Manage OpenAI & Anthropic compatible LLM profiles graphically with presets, live connectivity testing, and instant switching.",
+  "llm.desc": "Manage OpenAI Chat, OpenAI Responses, & Anthropic compatible LLM profiles graphically with presets, live connectivity testing, and instant switching.",
   "llm.addProfile": "Add LLM Profile",
   "llm.editProfile": "Edit LLM Profile",
   "llm.presetsTitle": "Quick Presets",

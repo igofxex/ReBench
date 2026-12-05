@@ -326,7 +326,7 @@ export interface UpsertMCPServerPayload {
 export interface LLMProfile {
   id: number;
   name: string;
-  provider: "openai" | "anthropic" | string;
+  provider: "openai" | "openai_responses" | "anthropic" | string;
   base_url: string;
   api_key_hint: string;
   model: string;
@@ -339,7 +339,7 @@ export interface LLMProfile {
 export interface UpsertLLMProfilePayload {
   id?: number;
   name: string;
-  provider: "openai" | "anthropic";
+  provider: "openai" | "openai_responses" | "anthropic";
   base_url: string;
   api_key: string;
   model: string;

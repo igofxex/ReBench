@@ -26,12 +26,34 @@ import {
 import { useI18n } from "@/lib/i18n";
 import type { LLMProfile, TestLLMProfileResult } from "@/lib/types";
 import { useAppStatus } from "@/components/app-shell";
+import { ModalPortal } from "@/components/modal-portal";
+
+type LLMProviderType = "openai" | "openai_responses" | "anthropic";
+
+function normalizeProvider(raw: string): LLMProviderType {
+  if (raw === "anthropic") return "anthropic";
+  if (raw === "openai_responses" || raw === "responses" || raw === "openai-responses") {
+    return "openai_responses";
+  }
+  return "openai";
+}
+
+function defaultBaseURLForProvider(provider: LLMProviderType): string {
+  switch (provider) {
+    case "anthropic":
+      return "https://api.anthropic.com";
+    case "openai_responses":
+      return "https://api.openai.com/v1/responses";
+    default:
+      return "https://api.openai.com/v1";
+  }
+}
 
 interface LLMPreset {
   id: string;
   label: string;
   name: string;
-  provider: "openai" | "anthropic";
+  provider: LLMProviderType;
   base_url: string;
   model: string;
   max_tokens: number;
@@ -40,11 +62,20 @@ interface LLMPreset {
 const PRESETS: LLMPreset[] = [
   {
     id: "openai",
-    label: "OpenAI GPT-4o",
+    label: "OpenAI GPT-4o (Chat)",
     name: "OpenAI GPT-4o",
     provider: "openai",
     base_url: "https://api.openai.com/v1",
     model: "gpt-4o",
+    max_tokens: 8192,
+  },
+  {
+    id: "openai_responses",
+    label: "OpenAI Responses API",
+    name: "OpenAI Responses",
+    provider: "openai_responses",
+    base_url: "https://api.openai.com/v1/responses",
+    model: "gpt-4.1",
     max_tokens: 8192,
   },
   {
@@ -111,7 +142,7 @@ export default function LLMConfigPage() {
   const [formOpen, setFormOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | undefined>(undefined);
   const [name, setName] = useState("");
-  const [provider, setProvider] = useState<"openai" | "anthropic">("openai");
+  const [provider, setProvider] = useState<LLMProviderType>("openai");
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState("");
@@ -153,7 +184,7 @@ export default function LLMConfigPage() {
   const openEditForm = (p: LLMProfile) => {
     setEditingId(p.id);
     setName(p.name);
-    setProvider(p.provider === "anthropic" ? "anthropic" : "openai");
+    setProvider(normalizeProvider(p.provider));
     setBaseUrl(p.base_url);
     setApiKey("");
     setModel(p.model);
@@ -330,10 +361,16 @@ export default function LLMConfigPage() {
                           className={`rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${
                             p.provider === "anthropic"
                               ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
-                              : "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                              : p.provider === "openai_responses"
+                                ? "border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300"
+                                : "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300"
                           }`}
                         >
-                          {p.provider === "anthropic" ? "Anthropic" : "OpenAI"}
+                          {p.provider === "anthropic"
+                            ? "Anthropic"
+                            : p.provider === "openai_responses"
+                              ? "Responses"
+                              : "OpenAI"}
                         </span>
                       </div>
                       <div className="mt-1 truncate font-mono text-xs text-foreground">{p.model}</div>
@@ -442,130 +479,145 @@ export default function LLMConfigPage() {
 
       {/* Add / Edit Modal */}
       {formOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-lg rounded-xl border border-border bg-card p-5 text-card-foreground shadow-xl">
-            <div className="mb-4 flex items-center justify-between border-b border-border pb-3">
-              <h2 className="text-base font-semibold">
-                {editingId ? t("llm.editProfile") : t("llm.addProfile")}
-              </h2>
-              <button
-                type="button"
-                onClick={() => setFormOpen(false)}
-                className="rounded-md p-1 text-muted-foreground hover:bg-accent cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleSave} className="space-y-3.5">
-              <div>
-                <label className="mb-1 block text-xs font-medium">{t("llm.form.name")}</label>
-                <input
-                  type="text"
-                  required
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder={t("llm.form.namePlaceholder")}
-                  className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:border-ring focus:outline-none"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1 block text-xs font-medium">{t("llm.form.provider")}</label>
-                  <select
-                    value={provider}
-                    onChange={(e) => setProvider(e.target.value === "anthropic" ? "anthropic" : "openai")}
-                    className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:border-ring focus:outline-none"
-                  >
-                    <option value="openai">OpenAI Compatible</option>
-                    <option value="anthropic">Anthropic</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="mb-1 block text-xs font-medium">{t("llm.form.maxTokens")}</label>
-                  <input
-                    type="number"
-                    min={256}
-                    max={200000}
-                    value={maxTokens}
-                    onChange={(e) => setMaxTokens(Number(e.target.value) || 8192)}
-                    className="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-sm focus:border-ring focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-medium">{t("llm.form.baseUrl")}</label>
-                <input
-                  type="text"
-                  value={baseUrl}
-                  onChange={(e) => setBaseUrl(e.target.value)}
-                  placeholder={t("llm.form.baseUrlPlaceholder")}
-                  className="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs focus:border-ring focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-medium">{t("llm.form.model")}</label>
-                <input
-                  type="text"
-                  required
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                  placeholder={t("llm.form.modelPlaceholder")}
-                  className="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs focus:border-ring focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-medium">{t("llm.form.apiKey")}</label>
-                <input
-                  type="password"
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  placeholder={editingId ? t("llm.form.apiKeyEditPlaceholder") : t("llm.form.apiKeyNewPlaceholder")}
-                  className="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs focus:border-ring focus:outline-none"
-                />
-              </div>
-
-              <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={isActive}
-                  onChange={(e) => setIsActive(e.target.checked)}
-                  className="h-4 w-4 rounded border-input accent-primary"
-                />
-                <span>{t("llm.form.setActive")}</span>
-              </label>
-
-              {saveError && (
-                <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 font-mono text-xs text-rose-700 dark:text-rose-300">
-                  {saveError}
-                </div>
-              )}
-
-              <div className="flex items-center justify-end gap-2 border-t border-border pt-3">
+        <ModalPortal>
+          <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/60 p-4 backdrop-blur-xs">
+            <div className="my-auto w-full max-w-lg max-h-[calc(100vh-2rem)] overflow-y-auto rounded-xl border border-border bg-card p-5 text-card-foreground shadow-xl">
+              <div className="mb-4 flex items-center justify-between border-b border-border pb-3">
+                <h2 className="text-base font-semibold">
+                  {editingId ? t("llm.editProfile") : t("llm.addProfile")}
+                </h2>
                 <button
                   type="button"
                   onClick={() => setFormOpen(false)}
-                  className="rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium hover:bg-accent cursor-pointer"
+                  className="rounded-md p-1 text-muted-foreground hover:bg-accent cursor-pointer"
                 >
-                  {t("common.cancel")}
-                </button>
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-primary px-4 py-1.5 text-xs font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50 cursor-pointer"
-                >
-                  {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-                  {saving ? t("common.saving") : t("common.save")}
+                  <X className="h-4 w-4" />
                 </button>
               </div>
-            </form>
+
+              <form onSubmit={handleSave} className="space-y-3.5">
+                <div>
+                  <label className="mb-1 block text-xs font-medium">{t("llm.form.name")}</label>
+                  <input
+                    type="text"
+                    required
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder={t("llm.form.namePlaceholder")}
+                    className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:border-ring focus:outline-none"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-xs font-medium">{t("llm.form.provider")}</label>
+                    <select
+                      value={provider}
+                      onChange={(e) => {
+                        const next = normalizeProvider(e.target.value);
+                        setProvider(next);
+                        const trimmed = baseUrl.trim();
+                        if (
+                          !trimmed ||
+                          trimmed === "https://api.openai.com/v1" ||
+                          trimmed === "https://api.openai.com/v1/responses" ||
+                          trimmed === "https://api.anthropic.com"
+                        ) {
+                          setBaseUrl(defaultBaseURLForProvider(next));
+                        }
+                      }}
+                      className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:border-ring focus:outline-none"
+                    >
+                      <option value="openai">OpenAI Chat Completions</option>
+                      <option value="openai_responses">OpenAI Responses API</option>
+                      <option value="anthropic">Anthropic Messages</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-xs font-medium">{t("llm.form.maxTokens")}</label>
+                    <input
+                      type="number"
+                      min={256}
+                      max={200000}
+                      value={maxTokens}
+                      onChange={(e) => setMaxTokens(Number(e.target.value) || 8192)}
+                      className="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-sm focus:border-ring focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-medium">{t("llm.form.baseUrl")}</label>
+                  <input
+                    type="text"
+                    value={baseUrl}
+                    onChange={(e) => setBaseUrl(e.target.value)}
+                    placeholder={defaultBaseURLForProvider(provider)}
+                    className="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs focus:border-ring focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-medium">{t("llm.form.model")}</label>
+                  <input
+                    type="text"
+                    required
+                    value={model}
+                    onChange={(e) => setModel(e.target.value)}
+                    placeholder={t("llm.form.modelPlaceholder")}
+                    className="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs focus:border-ring focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-medium">{t("llm.form.apiKey")}</label>
+                  <input
+                    type="password"
+                    value={apiKey}
+                    onChange={(e) => setApiKey(e.target.value)}
+                    placeholder={editingId ? t("llm.form.apiKeyEditPlaceholder") : t("llm.form.apiKeyNewPlaceholder")}
+                    className="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs focus:border-ring focus:outline-none"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={isActive}
+                    onChange={(e) => setIsActive(e.target.checked)}
+                    className="h-4 w-4 rounded border-input accent-primary"
+                  />
+                  <span>{t("llm.form.setActive")}</span>
+                </label>
+
+                {saveError && (
+                  <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 font-mono text-xs text-rose-700 dark:text-rose-300">
+                    {saveError}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2 border-t border-border pt-3">
+                  <button
+                    type="button"
+                    onClick={() => setFormOpen(false)}
+                    className="rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium hover:bg-accent cursor-pointer"
+                  >
+                    {t("common.cancel")}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-primary px-4 py-1.5 text-xs font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                  >
+                    {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                    {saving ? t("common.saving") : t("common.save")}
+                  </button>
+                </div>
+              </form>
+            </div>
           </div>
-        </div>
+        </ModalPortal>
       )}
     </div>
   );

@@ -24,6 +24,7 @@ import {
 import { formatJson } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import type { MCPServer } from "@/lib/types";
+import { ModalPortal } from "@/components/modal-portal";
 
 function kvToLines(map?: Record<string, string>): string {
   if (!map) return "";
@@ -362,8 +363,9 @@ export default function MCPManagerPage() {
 
       {/* Add / Edit Modal */}
       {formOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
-          <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-xl border border-border bg-card p-5 text-card-foreground shadow-xl">
+        <ModalPortal>
+          <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/60 p-4 backdrop-blur-xs">
+            <div className="my-auto max-h-[calc(100vh-2rem)] w-full max-w-lg overflow-y-auto rounded-xl border border-border bg-card p-5 text-card-foreground shadow-xl">
             <div className="mb-4 flex items-center justify-between border-b border-border pb-3">
               <h2 className="text-base font-semibold">
                 {isEditing ? t("mcp.editServer") : t("mcp.addServer")}
@@ -503,6 +505,7 @@ export default function MCPManagerPage() {
             </form>
           </div>
         </div>
+        </ModalPortal>
       )}
     </div>
   );

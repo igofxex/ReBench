@@ -39,8 +39,14 @@ func NewProviderFromEnv() LLMProvider {
 		if pref == "anthropic" {
 			return NewAnthropicProvider(anthropicKey, os.Getenv("ANTHROPIC_BASE_URL"), model)
 		}
+		if pref == "openai_responses" || pref == "responses" || pref == "openai-responses" {
+			return NewOpenAIResponsesProvider(openaiKey, os.Getenv("OPENAI_BASE_URL"), model)
+		}
 		return NewOpenAIProvider(openaiKey, os.Getenv("OPENAI_BASE_URL"), model)
 	case openaiKey != "":
+		if pref == "openai_responses" || pref == "responses" || pref == "openai-responses" {
+			return NewOpenAIResponsesProvider(openaiKey, os.Getenv("OPENAI_BASE_URL"), model)
+		}
 		return NewOpenAIProvider(openaiKey, os.Getenv("OPENAI_BASE_URL"), model)
 	case anthropicKey != "":
 		return NewAnthropicProvider(anthropicKey, os.Getenv("ANTHROPIC_BASE_URL"), model)

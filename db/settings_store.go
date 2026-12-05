@@ -15,7 +15,7 @@ import (
 type LLMProfile struct {
 	ID         int64     `json:"id"`
 	Name       string    `json:"name"`
-	Provider   string    `json:"provider"` // openai | anthropic
+	Provider   string    `json:"provider"` // openai | openai_responses | anthropic
 	BaseURL    string    `json:"base_url"`
 	APIKey     string    `json:"-"`            // never serialized raw in list responses
 	APIKeyHint string    `json:"api_key_hint"` // masked preview (e.g. sk-...ab12)
@@ -121,35 +121,69 @@ func (d *DB) SeedDefaultLLMProfileFromEnv(ctx context.Context) error {
 	model := strings.TrimSpace(os.Getenv("REBENCH_MODEL"))
 
 	var p LLMProfile
-	switch {
-	case openaiKey != "" && (pref != "anthropic" || anthropicKey == ""):
-		if model == "" {
-			model = "gpt-4o"
+	switch NormalizeLLMProvider(pref) {
+	case "anthropic":
+		if anthropicKey != "" {
+			if model == "" {
+				model = "claude-sonnet-4-20250514"
+			}
+			p = LLMProfile{
+				Name:      "Default Anthropic",
+				Provider:  "anthropic",
+				BaseURL:   strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL")),
+				APIKey:    anthropicKey,
+				Model:     model,
+				MaxTokens: 4096,
+				IsActive:  true,
+			}
 		}
-		p = LLMProfile{
-			Name:      "Default OpenAI",
-			Provider:  "openai",
-			BaseURL:   strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")),
-			APIKey:    openaiKey,
-			Model:     model,
-			MaxTokens: 4096,
-			IsActive:  true,
+	case "openai_responses":
+		if openaiKey != "" {
+			if model == "" {
+				model = "gpt-4o"
+			}
+			p = LLMProfile{
+				Name:      "Default OpenAI Responses",
+				Provider:  "openai_responses",
+				BaseURL:   strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")),
+				APIKey:    openaiKey,
+				Model:     model,
+				MaxTokens: 4096,
+				IsActive:  true,
+			}
 		}
-	case anthropicKey != "":
-		if model == "" {
-			model = "claude-sonnet-4-20250514"
+	}
+	if p.APIKey == "" {
+		switch {
+		case openaiKey != "":
+			if model == "" {
+				model = "gpt-4o"
+			}
+			p = LLMProfile{
+				Name:      "Default OpenAI",
+				Provider:  "openai",
+				BaseURL:   strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")),
+				APIKey:    openaiKey,
+				Model:     model,
+				MaxTokens: 4096,
+				IsActive:  true,
+			}
+		case anthropicKey != "":
+			if model == "" {
+				model = "claude-sonnet-4-20250514"
+			}
+			p = LLMProfile{
+				Name:      "Default Anthropic",
+				Provider:  "anthropic",
+				BaseURL:   strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL")),
+				APIKey:    anthropicKey,
+				Model:     model,
+				MaxTokens: 4096,
+				IsActive:  true,
+			}
+		default:
+			return nil
 		}
-		p = LLMProfile{
-			Name:      "Default Anthropic",
-			Provider:  "anthropic",
-			BaseURL:   strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL")),
-			APIKey:    anthropicKey,
-			Model:     model,
-			MaxTokens: 4096,
-			IsActive:  true,
-		}
-	default:
-		return nil
 	}
 
 	_, err := d.UpsertLLMProfile(ctx, p, p.APIKey)
@@ -196,12 +230,22 @@ func (d *DB) GetActiveLLMProfile(ctx context.Context) (*LLMProfile, error) {
 	return &p, nil
 }
 
+// NormalizeLLMProvider canonicalizes provider names to openai, openai_responses, or anthropic.
+func NormalizeLLMProvider(provider string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "anthropic":
+		return "anthropic"
+	case "openai_responses", "openai-responses", "responses", "response":
+		return "openai_responses"
+	default:
+		return "openai"
+	}
+}
+
 // UpsertLLMProfile creates or updates an LLM profile. If id > 0 and rawAPIKey is empty,
 // the previously stored API key is preserved.
 func (d *DB) UpsertLLMProfile(ctx context.Context, p LLMProfile, rawAPIKey string) (LLMProfile, error) {
-	if p.Provider != "anthropic" {
-		p.Provider = "openai"
-	}
+	p.Provider = NormalizeLLMProvider(p.Provider)
 	if p.MaxTokens <= 0 {
 		p.MaxTokens = 4096
 	}

@@ -263,7 +263,7 @@ CREATE TRIGGER trg_mcp_servers_upd BEFORE UPDATE ON mcp_servers
 CREATE TABLE IF NOT EXISTS llm_profiles (
     id          BIGSERIAL PRIMARY KEY,
     name        TEXT NOT NULL UNIQUE,
-    provider    TEXT NOT NULL DEFAULT 'openai' CHECK (provider IN ('openai','anthropic')),
+    provider    TEXT NOT NULL DEFAULT 'openai' CHECK (provider IN ('openai','openai_responses','anthropic')),
     base_url    TEXT NOT NULL DEFAULT '',
     api_key     TEXT NOT NULL DEFAULT '',
     model       TEXT NOT NULL DEFAULT '',
@@ -272,6 +272,9 @@ CREATE TABLE IF NOT EXISTS llm_profiles (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_provider_check;
+ALTER TABLE llm_profiles ADD CONSTRAINT llm_profiles_provider_check
+    CHECK (provider IN ('openai','openai_responses','anthropic'));
 DROP TRIGGER IF EXISTS trg_llm_profiles_upd ON llm_profiles;
 CREATE TRIGGER trg_llm_profiles_upd BEFORE UPDATE ON llm_profiles
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
