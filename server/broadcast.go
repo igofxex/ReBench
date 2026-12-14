@@ -22,16 +22,19 @@ type LiveToolStep struct {
 // LiveChatSnapshot captures the in-progress thinking, text, and tool steps for an
 // active MainAgent or ClaudeCode turn so page reloads or tab switches restore live state.
 type LiveChatSnapshot struct {
-	TaskID    int64          `json:"task_id"`
-	Worker    string         `json:"worker"`
-	Busy      bool           `json:"busy"`
-	Turn      int            `json:"turn"`
-	Phase     string         `json:"phase"` // thinking | tool | text | idle
-	Thinking  string         `json:"thinking,omitempty"`
-	Text      string         `json:"text,omitempty"`
-	Tools     []LiveToolStep `json:"tools,omitempty"`
-	StartedAt int64          `json:"started_at"`
-	UpdatedAt int64          `json:"updated_at"`
+	TaskID        int64          `json:"task_id"`
+	Worker        string         `json:"worker"`
+	Busy          bool           `json:"busy"`
+	Turn          int            `json:"turn"`
+	Phase         string         `json:"phase"` // thinking | tool | text | retrying | idle
+	StatusMessage string         `json:"status_message,omitempty"`
+	Retrying      bool           `json:"retrying,omitempty"`
+	RetryAttempt  int            `json:"retry_attempt,omitempty"`
+	Thinking      string         `json:"thinking,omitempty"`
+	Text          string         `json:"text,omitempty"`
+	Tools         []LiveToolStep `json:"tools,omitempty"`
+	StartedAt     int64          `json:"started_at"`
+	UpdatedAt     int64          `json:"updated_at"`
 }
 
 type liveKey struct {
@@ -145,23 +148,69 @@ func (b *Broadcaster) PublishStream(taskID int64, ev agent.StreamProgress) {
 		case "turn_start":
 			snap.Turn = ev.Turn
 			snap.Phase = "thinking"
+			snap.Retrying = false
+			snap.RetryAttempt = 0
+			snap.StatusMessage = ""
 			snap.Text = ""
 			if ev.Turn > 1 && snap.Thinking != "" {
 				snap.Thinking += "\n"
 			}
+		case "retry":
+			snap.Retrying = true
+			snap.RetryAttempt = ev.RetryAttempt
+			msg := ev.StatusMessage
+			if msg == "" {
+				msg = ev.Summary
+			}
+			snap.StatusMessage = msg
+			snap.Phase = "retrying"
+		case "status":
+			msg := ev.StatusMessage
+			if msg == "" {
+				msg = ev.Summary
+			}
+			snap.StatusMessage = msg
+		case "tool_progress":
+			snap.Retrying = false
+			snap.RetryAttempt = 0
+			msg := ev.Summary
+			if msg == "" {
+				msg = ev.StatusMessage
+			}
+			snap.StatusMessage = msg
+			snap.Phase = "tool"
+		case "cancelled":
+			snap.Retrying = false
+			snap.RetryAttempt = 0
+			snap.Busy = false
+			snap.Phase = "idle"
+			msg := ev.StatusMessage
+			if msg == "" {
+				msg = ev.Summary
+			}
+			snap.StatusMessage = msg
 		case "thinking_delta":
+			snap.Retrying = false
+			snap.RetryAttempt = 0
+			snap.StatusMessage = ""
 			snap.Phase = "thinking"
 			snap.Thinking += ev.Text
 			if len(snap.Thinking) > 32*1024 {
 				snap.Thinking = snap.Thinking[len(snap.Thinking)-32*1024:]
 			}
 		case "text_delta":
+			snap.Retrying = false
+			snap.RetryAttempt = 0
+			snap.StatusMessage = ""
 			snap.Phase = "text"
 			snap.Text += ev.Text
 			if len(snap.Text) > 32*1024 {
 				snap.Text = snap.Text[len(snap.Text)-32*1024:]
 			}
 		case "tool_use":
+			snap.Retrying = false
+			snap.RetryAttempt = 0
+			snap.StatusMessage = ""
 			snap.Phase = "tool"
 			snap.Tools = append(snap.Tools, LiveToolStep{
 				ToolUseID: ev.ToolUseID,

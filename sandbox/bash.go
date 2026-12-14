@@ -169,6 +169,11 @@ func ExecBash(ctx context.Context, opts BashOptions) (BashResult, error) {
 	}
 
 	raw := outBuf.Bytes()
+	origLen := len(raw)
+	raw = stripWSLNoise(raw)
+	if res.TotalBytes == origLen {
+		res.TotalBytes = len(raw)
+	}
 	if len(raw) <= spillLimit {
 		res.Output = string(raw)
 		return res, nil
@@ -267,4 +272,36 @@ func truncateUTF8(s string, maxBytes int) string {
 		cut--
 	}
 	return s[:cut]
+}
+
+// stripWSLNoise removes noisy Windows WSL path-translation warnings
+// (e.g. "wsl: Failed to translate 'E:\...'") from captured command output.
+func stripWSLNoise(data []byte) []byte {
+	if len(data) == 0 {
+		return data
+	}
+	if !bytes.Contains(data, []byte("wsl:")) && !bytes.Contains(data, []byte("WSL:")) {
+		return data
+	}
+	var out bytes.Buffer
+	out.Grow(len(data))
+	start := 0
+	for start < len(data) {
+		idx := bytes.IndexByte(data[start:], '\n')
+		var line []byte
+		if idx < 0 {
+			line = data[start:]
+			start = len(data)
+		} else {
+			line = data[start : start+idx+1]
+			start += idx + 1
+		}
+		trimmed := bytes.TrimSpace(bytes.TrimPrefix(line, []byte{0xef, 0xbb, 0xbf}))
+		if len(trimmed) >= len("wsl: failed to translate") &&
+			bytes.EqualFold(trimmed[:len("wsl: failed to translate")], []byte("wsl: failed to translate")) {
+			continue
+		}
+		out.Write(line)
+	}
+	return out.Bytes()
 }

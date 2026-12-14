@@ -432,6 +432,7 @@ func checkMandatoryDeny(toolName string, input json.RawMessage, runDir, samplesD
 	}
 
 	isCommanderRoot := workDir != "" && runDir != "" && (isSameCleanPath(runDir, workDir) || strings.EqualFold(filepath.Base(filepath.Clean(runDir)), "commander"))
+	taskDir := deriveTaskDir(runDir)
 
 	switch toolName {
 	case "Read":
@@ -439,10 +440,10 @@ func checkMandatoryDeny(toolName string, input json.RawMessage, runDir, samplesD
 			if isTmpPath(p) {
 				continue
 			}
-			if isPathAllowed(p, runDir, samplesDir, false) {
+			if isTaskReadAllowed(p, runDir, taskDir, samplesDir) {
 				continue
 			}
-			if workDir != "" && (isCommanderRoot || mode == "full_auto") && isPathWithin(p, workDir) {
+			if workDir != "" && (isCommanderRoot || mode == "full_auto") && isPathWithin(resolveAgainst(p, runDir), workDir) {
 				continue
 			}
 			if mode == "full_auto" {
@@ -452,21 +453,28 @@ func checkMandatoryDeny(toolName string, input json.RawMessage, runDir, samplesD
 			return Decision{
 				Action:   boundaryAction,
 				RuleName: "builtin-deny-path-escape",
-				Reason:   "read path escapes allowed runDir/samplesDir: " + p,
+				Reason:   "read path escapes allowed taskDir/runDir/samplesDir: " + p,
 			}, true
 		}
 	case "Write", "Edit":
 		for _, p := range extractPathFields(input) {
-			if isPathAllowed(p, runDir, "", true) {
+			if isWriteToReadOnlyArtifact(p, runDir, taskDir, samplesDir) {
+				return Decision{
+					Action:   "deny",
+					RuleName: "builtin-deny-write-outside-rundir",
+					Reason:   "write to read-only samples/unpacked directory is forbidden: " + p,
+				}, true
+			}
+			if isTaskWriteAllowed(p, runDir, taskDir, samplesDir) {
 				continue
 			}
-			if mode == "full_auto" && (isTmpPath(p) || (workDir != "" && isPathWithin(p, workDir) && !isSampleSubpath(p))) {
+			if mode == "full_auto" && (isTmpPath(p) || (workDir != "" && isPathWithin(resolveAgainst(p, runDir), workDir) && !isReadOnlyArtifactSubpath(p))) {
 				continue
 			}
 			return Decision{
 				Action:   boundaryAction,
 				RuleName: "builtin-deny-write-outside-rundir",
-				Reason:   "write path outside runDir requires authorization: " + p,
+				Reason:   "write path outside allowed runDir/shared/deliverables requires authorization: " + p,
 			}, true
 		}
 	case "compile_and_run":
@@ -500,7 +508,7 @@ func checkMandatoryDeny(toolName string, input json.RawMessage, runDir, samplesD
 				Reason:   "network exfiltration command requires authorization / is restricted",
 			}, true
 		}
-		if dec, blocked := checkShellPathSafety(cmdText, runDir, samplesDir, workDir, mode); blocked {
+		if dec, blocked := checkShellPathSafety(cmdText, runDir, taskDir, samplesDir, workDir, mode); blocked {
 			return dec, true
 		}
 	}
@@ -508,7 +516,7 @@ func checkMandatoryDeny(toolName string, input json.RawMessage, runDir, samplesD
 	return Decision{}, false
 }
 
-func checkShellPathSafety(cmdText, runDir, samplesDir, workDir, mode string) (Decision, bool) {
+func checkShellPathSafety(cmdText, runDir, taskDir, samplesDir, workDir, mode string) (Decision, bool) {
 	boundaryAction := "deny"
 	if mode == "full_auto" {
 		boundaryAction = "ask"
@@ -517,7 +525,7 @@ func checkShellPathSafety(cmdText, runDir, samplesDir, workDir, mode string) (De
 	// Strip quoted strings so embedded '>' (e.g. python3 -c "if a > /b:") never false-triggers.
 	unquoted := stripShellQuotes(cmdText)
 
-	// Check explicit shell redirections / tee targets outside runDir.
+	// Check explicit shell redirections / tee targets outside allowed write dirs.
 	for _, m := range reRedirect.FindAllStringSubmatch(unquoted, -1) {
 		if len(m) < 2 {
 			continue
@@ -529,25 +537,40 @@ func checkShellPathSafety(cmdText, runDir, samplesDir, workDir, mode string) (De
 		if strings.HasPrefix(target, "&") || strings.HasPrefix(target, "$") || strings.HasPrefix(target, "(") {
 			continue
 		}
+		if isWriteToReadOnlyArtifact(target, runDir, taskDir, samplesDir) {
+			return Decision{
+				Action:   "deny",
+				RuleName: "builtin-deny-write-outside-rundir",
+				Reason:   "shell write to read-only samples/unpacked directory is forbidden: " + target,
+			}, true
+		}
 		if isTmpPath(target) {
 			continue
 		}
-		if runDir != "" && !isPathAllowed(target, runDir, "", true) {
-			if mode == "full_auto" && workDir != "" && isPathWithin(target, workDir) && !isSampleSubpath(target) {
+		if runDir != "" && !isTaskWriteAllowed(target, runDir, taskDir, samplesDir) {
+			if mode == "full_auto" && workDir != "" && isPathWithin(resolveAgainst(target, runDir), workDir) && !isReadOnlyArtifactSubpath(target) {
 				continue
 			}
 			return Decision{
 				Action:   boundaryAction,
 				RuleName: "builtin-deny-write-outside-rundir",
-				Reason:   "shell write target outside runDir: " + target,
+				Reason:   "shell write target outside runDir/shared/deliverables: " + target,
 			}, true
 		}
 	}
 
-	// Check tokens containing ".." path traversal.
+	// Check tokens for read-only artifact writes and ".." path traversal.
 	tokens := splitShellTokens(cmdText)
 	for idx, tok := range tokens {
 		cleanTok := strings.Trim(tok, `"'`)
+		isWriteCtx := isShellWriteContext(tokens, idx)
+		if isWriteCtx && isWriteToReadOnlyArtifact(cleanTok, runDir, taskDir, samplesDir) {
+			return Decision{
+				Action:   "deny",
+				RuleName: "builtin-deny-write-outside-rundir",
+				Reason:   "write to read-only samples/unpacked directory is forbidden: " + cleanTok,
+			}, true
+		}
 		if !containsDotDotSegment(cleanTok) {
 			continue
 		}
@@ -561,27 +584,26 @@ func checkShellPathSafety(cmdText, runDir, samplesDir, workDir, mode string) (De
 				Reason:   "path traversal (..) is forbidden: " + cleanTok,
 			}, true
 		}
-		isWriteCtx := isShellWriteContext(tokens, idx)
 		if isWriteCtx {
-			if !isPathAllowed(cleanTok, runDir, "", true) && !isTmpPath(cleanTok) {
-				if mode == "full_auto" && workDir != "" && isPathWithin(cleanTok, workDir) && !isSampleSubpath(cleanTok) {
+			if !isTaskWriteAllowed(cleanTok, runDir, taskDir, samplesDir) && !isTmpPath(cleanTok) {
+				if mode == "full_auto" && workDir != "" && isPathWithin(resolveAgainst(cleanTok, runDir), workDir) && !isReadOnlyArtifactSubpath(cleanTok) {
 					continue
 				}
 				return Decision{
 					Action:   boundaryAction,
 					RuleName: "builtin-deny-write-outside-rundir",
-					Reason:   "write traversal outside runDir: " + cleanTok,
+					Reason:   "write traversal outside runDir/shared/deliverables: " + cleanTok,
 				}, true
 			}
 		} else {
-			if !isPathAllowed(cleanTok, runDir, samplesDir, false) && !isTmpPath(cleanTok) {
+			if !isTaskReadAllowed(cleanTok, runDir, taskDir, samplesDir) && !isTmpPath(cleanTok) {
 				if mode == "full_auto" {
 					continue
 				}
 				return Decision{
 					Action:   "deny",
 					RuleName: "builtin-deny-path-traversal",
-					Reason:   "path traversal escaping runDir is forbidden: " + cleanTok,
+					Reason:   "path traversal escaping taskDir/runDir is forbidden: " + cleanTok,
 				}, true
 			}
 		}
@@ -801,6 +823,127 @@ func isTmpPath(p string) bool {
 func isSampleSubpath(p string) bool {
 	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"))
 	return strings.Contains(norm, "/samples/") || strings.HasPrefix(norm, "samples/") || strings.HasSuffix(norm, "/samples")
+}
+
+func isUnpackedSubpath(p string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"))
+	return strings.Contains(norm, "/workspace/unpacked/") ||
+		strings.HasPrefix(norm, "workspace/unpacked/") ||
+		strings.HasSuffix(norm, "/workspace/unpacked") ||
+		norm == "workspace/unpacked"
+}
+
+func isReadOnlyArtifactSubpath(p string) bool {
+	return isSampleSubpath(p) || isUnpackedSubpath(p)
+}
+
+func isIntentDirName(name string) bool {
+	if len(name) < 2 || (name[0] != 'i' && name[0] != 'I') {
+		return false
+	}
+	for j := 1; j < len(name); j++ {
+		if name[j] < '0' || name[j] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// deriveTaskDir derives the parent task directory when runDir is an intent worker
+// directory named i<digits> (e.g. <taskDir>/i1 -> <taskDir>).
+func deriveTaskDir(runDir string) string {
+	if strings.TrimSpace(runDir) == "" {
+		return ""
+	}
+	clean := filepath.Clean(normalizePlatformPath(runDir))
+	if isIntentDirName(filepath.Base(clean)) {
+		return filepath.Dir(clean)
+	}
+	return ""
+}
+
+func isWriteToReadOnlyArtifact(targetPath, runDir, taskDir, samplesDir string) bool {
+	if strings.TrimSpace(targetPath) == "" {
+		return false
+	}
+	if isReadOnlyArtifactSubpath(targetPath) {
+		return true
+	}
+	if runDir == "" {
+		return false
+	}
+	resolved := resolveAgainst(targetPath, runDir)
+	if isReadOnlyArtifactSubpath(resolved) {
+		return true
+	}
+	if samplesDir != "" && isPathWithin(resolved, samplesDir) {
+		return true
+	}
+	if taskDir != "" {
+		if isPathWithin(resolved, filepath.Join(taskDir, "samples")) ||
+			isPathWithin(resolved, filepath.Join(taskDir, "workspace", "unpacked")) {
+			return true
+		}
+	}
+	return false
+}
+
+// isTaskReadAllowed allows read-only access inside runDir, samplesDir, and shared
+// task directories (samples/, workspace/, shared/, deliverables/, sibling i<id>/).
+func isTaskReadAllowed(targetPath, runDir, taskDir, samplesDir string) bool {
+	if isPathAllowed(targetPath, runDir, samplesDir, false) {
+		return true
+	}
+	if taskDir == "" || runDir == "" {
+		return false
+	}
+	resolved := resolveAgainst(targetPath, runDir)
+	if !isPathWithin(resolved, taskDir) {
+		return false
+	}
+	absTask, err := filepath.Abs(normalizePlatformPath(taskDir))
+	if err != nil {
+		absTask = filepath.Clean(taskDir)
+	}
+	absTarget, err := filepath.Abs(resolved)
+	if err != nil {
+		absTarget = resolved
+	}
+	if runtime.GOOS == "windows" {
+		absTask = strings.ToLower(absTask)
+		absTarget = strings.ToLower(absTarget)
+	}
+	rel, err := filepath.Rel(absTask, absTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	firstSeg := strings.SplitN(filepath.ToSlash(rel), "/", 2)[0]
+	switch strings.ToLower(firstSeg) {
+	case "samples", "workspace", "shared", "deliverables":
+		return true
+	default:
+		return isIntentDirName(firstSeg)
+	}
+}
+
+// isTaskWriteAllowed allows writes inside runDir, <taskDir>/shared/, and <taskDir>/deliverables/,
+// while strictly denying writes to samples/ or workspace/unpacked/.
+func isTaskWriteAllowed(targetPath, runDir, taskDir, samplesDir string) bool {
+	if targetPath == "" {
+		return true
+	}
+	if isWriteToReadOnlyArtifact(targetPath, runDir, taskDir, samplesDir) {
+		return false
+	}
+	if isPathAllowed(targetPath, runDir, "", true) {
+		return true
+	}
+	if taskDir == "" || runDir == "" {
+		return false
+	}
+	resolved := resolveAgainst(targetPath, runDir)
+	return isPathWithin(resolved, filepath.Join(taskDir, "shared")) ||
+		isPathWithin(resolved, filepath.Join(taskDir, "deliverables"))
 }
 
 func isSameCleanPath(a, b string) bool {

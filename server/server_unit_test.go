@@ -32,8 +32,10 @@ func TestParseConstraints(t *testing.T) {
 
 func TestSanitizeSampleFilename(t *testing.T) {
 	cases := map[string]string{
-		"../../etc/passwd": "passwd",
-		"my cipher (1).bin": "my_cipher__1_.bin",
+		"../../etc/passwd":  "passwd",
+		"my cipher (1).bin": "my cipher (1).bin",
+		"测试脚本.sh":           "测试脚本.sh",
+		"bad<name>?.bin":    "bad_name__.bin",
 		"":                  "sample.bin",
 		"...":               "sample.bin",
 		"l1_cipher":         "l1_cipher",

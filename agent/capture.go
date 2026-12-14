@@ -30,16 +30,19 @@ type NewTaskSpec struct {
 
 // StreamProgress carries real-time ephemeral streaming updates for live agent UI tracking.
 type StreamProgress struct {
-	TaskID    int64  `json:"task_id"`
-	Worker    string `json:"worker"`
-	Kind      string `json:"kind"` // turn_start | thinking_delta | text_delta | tool_use | tool_result | done | error
-	Turn      int    `json:"turn,omitempty"`
-	Text      string `json:"text,omitempty"`
-	Tool      string `json:"tool,omitempty"`
-	ToolUseID string `json:"tool_use_id,omitempty"`
-	Summary   string `json:"summary,omitempty"`
-	Detail    string `json:"detail,omitempty"`
-	IsError   bool   `json:"is_error,omitempty"`
+	TaskID        int64  `json:"task_id"`
+	Worker        string `json:"worker"`
+	Kind          string `json:"kind"` // turn_start | thinking_delta | text_delta | tool_use | tool_result | tool_progress | retry | status | cancelled | done | error
+	Turn          int    `json:"turn,omitempty"`
+	Text          string `json:"text,omitempty"`
+	Tool          string `json:"tool,omitempty"`
+	ToolUseID     string `json:"tool_use_id,omitempty"`
+	Summary       string `json:"summary,omitempty"`
+	Detail        string `json:"detail,omitempty"`
+	IsError       bool   `json:"is_error,omitempty"`
+	StatusMessage string `json:"status_message,omitempty"`
+	RetryAttempt  int    `json:"retry_attempt,omitempty"`
+	RetryMax      int    `json:"retry_max,omitempty"`
 }
 
 // UsageEntry reports one completed LLM turn's token usage breakdown.
@@ -68,17 +71,18 @@ type EngineCallbacks struct {
 
 // AgentConfig carries shared runtime dependencies and budgets for all ReBench agents.
 type AgentConfig struct {
-	DB             *db.DB
-	WorkDir        string
-	PTY            *sandbox.PTYManager
-	Guard          *guard.Guard
-	MCP            *mcp.Manager
-	UseDocker      bool
-	Provider       LLMProvider
-	Model          string
-	MaxTurns       int
-	UnlimitedTurns bool
-	RunTimeout     time.Duration
+	DB              *db.DB
+	WorkDir         string
+	PTY             *sandbox.PTYManager
+	Guard           *guard.Guard
+	MCP             *mcp.Manager
+	UseDocker       bool
+	Provider        LLMProvider
+	Model           string
+	MaxTurns        int
+	UnlimitedTurns  bool
+	MaxTokensBudget int
+	RunTimeout      time.Duration
 }
 
 // ensureTaskDir creates and returns <workDir>/tasks/<taskID>.
@@ -102,6 +106,27 @@ func ensureSamplesDir(workDir string, taskID int64) string {
 // ensureIntentDir creates and returns <workDir>/tasks/<taskID>/i<intentID>.
 func ensureIntentDir(workDir string, taskID, intentID int64) string {
 	dir := filepath.Join(ensureTaskDir(workDir, taskID), "i"+strconv.FormatInt(intentID, 10))
+	_ = os.MkdirAll(dir, 0o755)
+	return dir
+}
+
+// ensureSharedDir creates and returns <workDir>/tasks/<taskID>/shared.
+func ensureSharedDir(workDir string, taskID int64) string {
+	dir := filepath.Join(ensureTaskDir(workDir, taskID), "shared")
+	_ = os.MkdirAll(dir, 0o755)
+	return dir
+}
+
+// ensureUnpackedDir creates and returns <workDir>/tasks/<taskID>/workspace/unpacked.
+func ensureUnpackedDir(workDir string, taskID int64) string {
+	dir := filepath.Join(ensureTaskDir(workDir, taskID), "workspace", "unpacked")
+	_ = os.MkdirAll(dir, 0o755)
+	return dir
+}
+
+// ensureDeliverablesDir creates and returns <workDir>/tasks/<taskID>/deliverables.
+func ensureDeliverablesDir(workDir string, taskID int64) string {
+	dir := filepath.Join(ensureTaskDir(workDir, taskID), "deliverables")
 	_ = os.MkdirAll(dir, 0o755)
 	return dir
 }

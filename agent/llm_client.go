@@ -200,6 +200,12 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req LLMRequest, onEvent fun
 	if client == nil {
 		client = &http.Client{Timeout: defaultHTTPTimeout}
 	}
+	emit := func(ev StreamEvent) {
+		if onEvent != nil {
+			onEvent(ev)
+		}
+	}
+
 	resp, err := doHTTPStreamWithRetry(ctx, client, "openai", func() (*http.Request, error) {
 		r, rErr := http.NewRequestWithContext(ctx, http.MethodPost, p.endpointURL(), bytes.NewReader(bodyBytes))
 		if rErr != nil {
@@ -211,6 +217,13 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req LLMRequest, onEvent fun
 			r.Header.Set("Authorization", "Bearer "+p.APIKey)
 		}
 		return r, nil
+	}, func(attempt, maxAttempts int, wait time.Duration, reason string) {
+		emit(StreamEvent{
+			Kind:          "retry",
+			RetryAttempt:  attempt,
+			RetryMax:      maxAttempts,
+			StatusMessage: fmt.Sprintf("LLM 请求重试 (%d/%d)，%s 后重试: %s", attempt, maxAttempts, wait, reason),
+		})
 	})
 	if err != nil {
 		return nil, err
@@ -218,20 +231,16 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req LLMRequest, onEvent fun
 	defer resp.Body.Close()
 
 	type pendingCall struct {
-		id   string
-		name string
-		args strings.Builder
+		id                string
+		name              string
+		args              strings.Builder
+		lastProgressBytes int
+		lastProgressAt    time.Time
 	}
 	callsByIdx := map[int]*pendingCall{}
 	var thinkingBuf, textBuf strings.Builder
 	var inputToks, outputToks, cacheHitToks, cacheMissToks int
 	var stopReason string
-
-	emit := func(ev StreamEvent) {
-		if onEvent != nil {
-			onEvent(ev)
-		}
-	}
 
 	reader := bufio.NewReader(resp.Body)
 	for {
@@ -318,7 +327,7 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req LLMRequest, onEvent fun
 							for _, tc := range ch.Delta.ToolCalls {
 								pc := callsByIdx[tc.Index]
 								if pc == nil {
-									pc = &pendingCall{}
+									pc = &pendingCall{lastProgressAt: time.Now()}
 									callsByIdx[tc.Index] = pc
 								}
 								if tc.ID != "" {
@@ -329,6 +338,21 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req LLMRequest, onEvent fun
 								}
 								if tc.Function.Arguments != "" {
 									pc.args.WriteString(tc.Function.Arguments)
+									curLen := pc.args.Len()
+									if curLen-pc.lastProgressBytes >= 2048 || (curLen > pc.lastProgressBytes && time.Since(pc.lastProgressAt) >= 500*time.Millisecond) {
+										pc.lastProgressBytes = curLen
+										pc.lastProgressAt = time.Now()
+										toolName := pc.name
+										if toolName == "" {
+											toolName = "tool"
+										}
+										emit(StreamEvent{
+											Kind:          "tool_progress",
+											ToolName:      toolName,
+											ToolArgsBytes: curLen,
+											StatusMessage: fmt.Sprintf("正在生成工具参数 %s (%.1f KB)...", toolName, float64(curLen)/1024.0),
+										})
+									}
 								}
 							}
 						}
@@ -537,6 +561,12 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req LLMRequest, onEvent 
 	if client == nil {
 		client = &http.Client{Timeout: defaultHTTPTimeout}
 	}
+	emit := func(ev StreamEvent) {
+		if onEvent != nil {
+			onEvent(ev)
+		}
+	}
+
 	resp, err := doHTTPStreamWithRetry(ctx, client, "anthropic", func() (*http.Request, error) {
 		r, rErr := http.NewRequestWithContext(ctx, http.MethodPost, p.endpointURL(), bytes.NewReader(bodyBytes))
 		if rErr != nil {
@@ -550,6 +580,13 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req LLMRequest, onEvent 
 			r.Header.Set("x-api-key", p.APIKey)
 		}
 		return r, nil
+	}, func(attempt, maxAttempts int, wait time.Duration, reason string) {
+		emit(StreamEvent{
+			Kind:          "retry",
+			RetryAttempt:  attempt,
+			RetryMax:      maxAttempts,
+			StatusMessage: fmt.Sprintf("LLM 请求重试 (%d/%d)，%s 后重试: %s", attempt, maxAttempts, wait, reason),
+		})
 	})
 	if err != nil {
 		return nil, err
@@ -557,22 +594,18 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req LLMRequest, onEvent 
 	defer resp.Body.Close()
 
 	type activeBlock struct {
-		blockType string
-		id        string
-		name      string
-		args      strings.Builder
+		blockType         string
+		id                string
+		name              string
+		args              strings.Builder
+		lastProgressBytes int
+		lastProgressAt    time.Time
 	}
 	blocks := map[int]*activeBlock{}
 	var toolCalls []ToolCall
 	var thinkingBuf, textBuf strings.Builder
 	var inputToks, outputToks, cacheHitToks, cacheMissToks int
 	var stopReason string
-
-	emit := func(ev StreamEvent) {
-		if onEvent != nil {
-			onEvent(ev)
-		}
-	}
 
 	reader := bufio.NewReader(resp.Body)
 	var currentEvent string
@@ -646,9 +679,10 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req LLMRequest, onEvent 
 						case "content_block_start":
 							if evData.ContentBlock != nil {
 								blocks[evData.Index] = &activeBlock{
-									blockType: evData.ContentBlock.Type,
-									id:        evData.ContentBlock.ID,
-									name:      evData.ContentBlock.Name,
+									blockType:      evData.ContentBlock.Type,
+									id:             evData.ContentBlock.ID,
+									name:           evData.ContentBlock.Name,
+									lastProgressAt: time.Now(),
 								}
 							}
 						case "content_block_delta":
@@ -667,6 +701,21 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req LLMRequest, onEvent 
 								case "input_json_delta":
 									if blk := blocks[evData.Index]; blk != nil {
 										blk.args.WriteString(evData.Delta.PartialJSON)
+										curLen := blk.args.Len()
+										if curLen-blk.lastProgressBytes >= 2048 || (curLen > blk.lastProgressBytes && time.Since(blk.lastProgressAt) >= 500*time.Millisecond) {
+											blk.lastProgressBytes = curLen
+											blk.lastProgressAt = time.Now()
+											toolName := blk.name
+											if toolName == "" {
+												toolName = "tool"
+											}
+											emit(StreamEvent{
+												Kind:          "tool_progress",
+												ToolName:      toolName,
+												ToolArgsBytes: curLen,
+												StatusMessage: fmt.Sprintf("正在生成工具参数 %s (%.1f KB)...", toolName, float64(curLen)/1024.0),
+											})
+										}
 									}
 								}
 							}
@@ -752,11 +801,17 @@ func doHTTPStreamWithRetry(
 	client *http.Client,
 	providerLabel string,
 	makeReq func() (*http.Request, error),
+	onRetry func(attempt, maxAttempts int, wait time.Duration, reason string),
 ) (*http.Response, error) {
 	backoffs := []time.Duration{0, 1 * time.Second, 2 * time.Second, 4 * time.Second}
+	maxRetries := len(backoffs) - 1
 	var lastErr error
+	var lastReason string
 	for attempt, wait := range backoffs {
 		if attempt > 0 {
+			if onRetry != nil {
+				onRetry(attempt, maxRetries, wait, lastReason)
+			}
 			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
@@ -773,6 +828,7 @@ func doHTTPStreamWithRetry(
 		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = fmt.Errorf("%s stream request: %w", providerLabel, err)
+			lastReason = err.Error()
 			if ctx.Err() != nil {
 				return nil, lastErr
 			}
@@ -784,6 +840,7 @@ func doHTTPStreamWithRetry(
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 		_ = resp.Body.Close()
 		lastErr = fmt.Errorf("%s api error %d: %s", providerLabel, resp.StatusCode, strings.TrimSpace(string(errBody)))
+		lastReason = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		if !isTransientHTTPStatus(resp.StatusCode) {
 			return nil, lastErr
 		}

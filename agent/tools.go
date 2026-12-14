@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -160,6 +163,8 @@ func BuildWorkerTools(tc *ToolContext) []RegisteredTool {
 		tc.readFileTool(),
 		tc.writeFileTool(),
 		tc.editFileTool(),
+		tc.listTaskFilesTool(),
+		tc.publishDeliverableTool(),
 		tc.compileAndRunTool(),
 		tc.disassembleSliceTool(),
 		tc.listSymbolsTool(),
@@ -181,6 +186,7 @@ func BuildPlannerTools(tc *ToolContext) []RegisteredTool {
 	return []RegisteredTool{
 		tc.envInspectTool(),
 		tc.readFileTool(),
+		tc.listTaskFilesTool(),
 		tc.listSymbolsTool(),
 		tc.graphOverviewTool(),
 		tc.listFactsTool(),
@@ -202,6 +208,7 @@ func BuildMainAgentTools(tc *ToolContext) []RegisteredTool {
 		tc.envInspectTool(),
 		tc.listTasksTool(),
 		tc.readFileTool(),
+		tc.listTaskFilesTool(),
 		tc.listSymbolsTool(),
 		tc.graphOverviewTool(),
 		tc.listFactsTool(),
@@ -237,6 +244,8 @@ func BuildClaudeCodeTools(tc *ToolContext) []RegisteredTool {
 		tc.readFileTool(),
 		tc.writeFileTool(),
 		tc.editFileTool(),
+		tc.listTaskFilesTool(),
+		tc.publishDeliverableTool(),
 		tc.disassembleSliceTool(),
 		tc.bashTool(),
 		tc.shellOpenTool(),
@@ -613,6 +622,25 @@ func normalizeToolPath(target string) string {
 	return trimmed
 }
 
+func (tc *ToolContext) taskDirFor(taskID int64) string {
+	eff := tc.effectiveTaskID(taskID)
+	if eff > 0 {
+		if strings.TrimSpace(tc.WorkDir) != "" {
+			return filepath.Join(tc.WorkDir, "tasks", strconv.FormatInt(eff, 10))
+		}
+		if tc.SamplesDir != "" && eff == tc.TaskID {
+			return filepath.Dir(tc.SamplesDir)
+		}
+		if tc.RunDir != "" && eff == tc.TaskID {
+			return filepath.Dir(tc.RunDir)
+		}
+	}
+	if tc.SamplesDir != "" {
+		return filepath.Dir(tc.SamplesDir)
+	}
+	return tc.RunDir
+}
+
 func (tc *ToolContext) resolveSafePath(target string, allowSamples bool) (string, error) {
 	return tc.resolveSafePathWithCtx(context.Background(), target, allowSamples)
 }
@@ -634,12 +662,42 @@ func (tc *ToolContext) resolveSafePathWithCtx(ctx context.Context, target string
 	}
 
 	if pathWithinRoot(candidate, absRun) {
+		if allowSamples && !filepath.IsAbs(target) {
+			if _, statErr := os.Stat(candidate); errors.Is(statErr, os.ErrNotExist) {
+				if td := tc.taskDirFor(0); td != "" {
+					if absTask, tErr := filepath.Abs(td); tErr == nil {
+						alt := filepath.Clean(filepath.Join(absTask, target))
+						if pathWithinRoot(alt, absTask) {
+							if _, altErr := os.Stat(alt); altErr == nil {
+								return alt, nil
+							}
+						}
+					}
+				}
+			}
+		}
 		return candidate, nil
 	}
 	if allowSamples && tc.SamplesDir != "" {
 		absSamples, err := filepath.Abs(tc.SamplesDir)
 		if err == nil && pathWithinRoot(candidate, absSamples) {
 			return candidate, nil
+		}
+	}
+	// Allow reading across the current task's workspace (samples/, workspace/unpacked/, shared/, deliverables/, sibling i<id>/).
+	if allowSamples {
+		if td := tc.taskDirFor(0); td != "" {
+			if absTask, tErr := filepath.Abs(td); tErr == nil {
+				if pathWithinRoot(candidate, absTask) {
+					return candidate, nil
+				}
+				if !filepath.IsAbs(target) {
+					alt := filepath.Clean(filepath.Join(absTask, target))
+					if pathWithinRoot(alt, absTask) {
+						return alt, nil
+					}
+				}
+			}
 		}
 	}
 	// Commander / MainAgent / Planner can read across the workbench WorkDir (all tasks/samples/artifacts).
@@ -705,9 +763,9 @@ func (tc *ToolContext) readFileTool() RegisteredTool {
 	return RegisteredTool{
 		Def: ToolDef{
 			Name:        "Read",
-			Description: "Read a file inside runDir or read-only samplesDir, with optional 1-based line offset and line limit.",
+			Description: "Read a file inside runDir or task directories (samples/, workspace/unpacked/, shared/, deliverables/, and sibling i<id>/), with optional 1-based line offset and line limit.",
 			Parameters: schemaObj(map[string]any{
-				"path":   schemaStr("File path (relative to runDir, or inside samplesDir)"),
+				"path":   schemaStr("File path (relative to runDir or task root such as samples/..., shared/..., workspace/unpacked/..., deliverables/..., i<id>/...)"),
 				"offset": schemaInt("Optional 1-based starting line number"),
 				"limit":  schemaInt("Optional maximum number of lines to return (default 400)"),
 			}, "path"),
@@ -1224,6 +1282,8 @@ func (tc *ToolContext) effectiveTaskID(requested int64) int64 {
 	return tc.TaskID
 }
 
+var errNoTaskSamples = errors.New("no binary samples registered")
+
 func (tc *ToolContext) resolveSampleID(ctx context.Context, requested int64) (int64, error) {
 	return tc.resolveSampleIDForTask(ctx, tc.TaskID, requested)
 }
@@ -1241,7 +1301,7 @@ func (tc *ToolContext) resolveSampleIDForTask(ctx context.Context, taskID, reque
 		return 0, err
 	}
 	if len(samples) == 0 {
-		return 0, fmt.Errorf("no samples found for task %d", effTask)
+		return 0, fmt.Errorf("%w for task %d", errNoTaskSamples, effTask)
 	}
 	return samples[0].ID, nil
 }
@@ -1280,6 +1340,13 @@ func (tc *ToolContext) listSymbolsTool() RegisteredTool {
 			}
 			sampleID, err := tc.resolveSampleIDForTask(ctx, req.TaskID, req.SampleID)
 			if err != nil {
+				if errors.Is(err, errNoTaskSamples) {
+					return mustJSON(map[string]any{
+						"symbols": []db.Symbol{},
+						"total":   0,
+						"note":    "no binary samples registered",
+					}), nil
+				}
 				return "", err
 			}
 			limit := req.Limit
@@ -1354,6 +1421,14 @@ func (tc *ToolContext) upsertSymbolsTool() RegisteredTool {
 			}
 			sampleID, err := tc.resolveSampleID(ctx, req.SampleID)
 			if err != nil {
+				if errors.Is(err, errNoTaskSamples) {
+					return mustJSON(map[string]any{
+						"symbols":     []db.Symbol{},
+						"total":       0,
+						"saved_count": 0,
+						"note":        "no binary samples registered",
+					}), nil
+				}
 				return "", err
 			}
 			batch := make([]db.Symbol, 0, len(req.Symbols))
@@ -2439,6 +2514,230 @@ func (tc *ToolContext) dispatchNewTaskTool() RegisteredTool {
 				"auto_start":   autoStart,
 				"workbench":    fmt.Sprintf("/tasks/detail?id=%d", newID),
 				"report_route": fmt.Sprintf("/tasks/report?id=%d", newID),
+			}), nil
+		},
+	}
+}
+
+func (tc *ToolContext) publishDeliverableTool() RegisteredTool {
+	return RegisteredTool{
+		Def: ToolDef{
+			Name:        "publish_deliverable",
+			Description: "Publish a final deliverable file (report, script, decrypted output, recovered source, etc.) into the task's deliverables/ directory for direct user download.",
+			Parameters: schemaObj(map[string]any{
+				"filename":    schemaStr("Relative path inside deliverables/ (e.g. 'report.md' or 'scripts/decrypt.py')"),
+				"content":     schemaStr("Optional text content to write directly into deliverables/<filename>"),
+				"source_path": schemaStr("Optional existing file path in runDir/shared/task workspace to copy into deliverables/<filename>"),
+				"description": schemaStr("Short human-readable description of this deliverable"),
+				"task_id":     schemaInt("Optional task ID (defaults to current task)"),
+			}, "filename"),
+		},
+		ExploreOnly: false,
+		Handler: func(ctx context.Context, input json.RawMessage) (string, error) {
+			var req struct {
+				Filename    string  `json:"filename"`
+				Content     *string `json:"content"`
+				SourcePath  string  `json:"source_path"`
+				Description string  `json:"description"`
+				TaskID      int64   `json:"task_id"`
+			}
+			if err := json.Unmarshal(input, &req); err != nil {
+				return "", fmt.Errorf("invalid publish_deliverable input: %w", err)
+			}
+			effTaskID := tc.effectiveTaskID(req.TaskID)
+			if effTaskID <= 0 {
+				return "", fmt.Errorf("task_id is required to publish a deliverable")
+			}
+
+			rel := strings.ReplaceAll(strings.TrimSpace(req.Filename), "\\", "/")
+			rel = strings.TrimPrefix(rel, "/")
+			if rel == "" || rel == "." {
+				return "", fmt.Errorf("filename is required")
+			}
+			for _, seg := range strings.Split(rel, "/") {
+				if seg == ".." {
+					return "", fmt.Errorf("filename %q must not contain '..'", req.Filename)
+				}
+			}
+
+			taskDir := tc.taskDirFor(effTaskID)
+			if taskDir == "" {
+				return "", fmt.Errorf("task workspace directory is not configured")
+			}
+			deliverablesDir := filepath.Join(taskDir, "deliverables")
+			if err := os.MkdirAll(deliverablesDir, 0o755); err != nil {
+				return "", fmt.Errorf("create deliverables dir: %w", err)
+			}
+			absDeliverables, err := filepath.Abs(deliverablesDir)
+			if err != nil {
+				return "", fmt.Errorf("resolve deliverables dir: %w", err)
+			}
+			dst := filepath.Clean(filepath.Join(absDeliverables, filepath.FromSlash(rel)))
+			if !pathWithinRoot(dst, absDeliverables) || dst == absDeliverables {
+				return "", fmt.Errorf("filename %q escapes deliverables directory", req.Filename)
+			}
+
+			var data []byte
+			if src := strings.TrimSpace(req.SourcePath); src != "" {
+				resolvedSrc, sErr := tc.resolveSafePathWithCtx(ctx, src, true)
+				if sErr != nil {
+					return "", fmt.Errorf("resolve source_path: %w", sErr)
+				}
+				raw, rErr := os.ReadFile(resolvedSrc)
+				if rErr != nil {
+					return "", fmt.Errorf("read source_path: %w", rErr)
+				}
+				data = raw
+			} else if req.Content != nil {
+				data = []byte(*req.Content)
+			} else {
+				return "", fmt.Errorf("either content or source_path is required")
+			}
+
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return "", fmt.Errorf("create deliverable parent dir: %w", err)
+			}
+			if err := os.WriteFile(dst, data, 0o644); err != nil {
+				return "", fmt.Errorf("write deliverable: %w", err)
+			}
+			tc.incWrites(1)
+
+			slashRel := filepath.ToSlash(strings.TrimPrefix(dst, absDeliverables+string(filepath.Separator)))
+			downloadURL := fmt.Sprintf("/api/tasks/%d/deliverables/file?path=%s&scope=deliverables&download=1", effTaskID, url.QueryEscape(slashRel))
+			return mustJSON(map[string]any{
+				"ok":               true,
+				"filename":         slashRel,
+				"deliverable_path": dst,
+				"bytes":            len(data),
+				"description":      strings.TrimSpace(req.Description),
+				"download_url":     downloadURL,
+			}), nil
+		},
+	}
+}
+
+func (tc *ToolContext) listTaskFilesTool() RegisteredTool {
+	return RegisteredTool{
+		Def: ToolDef{
+			Name:        "list_task_files",
+			Description: "List files across samples/, workspace/unpacked/, shared/, deliverables/, and sibling worker i<id>/ directories for the task.",
+			Parameters: schemaObj(map[string]any{
+				"task_id": schemaInt("Optional task ID (defaults to current task)"),
+				"scope":   schemaStr("Optional filter: all | samples | unpacked | shared | deliverables | workers (default all)"),
+				"limit":   schemaInt("Max entries to return (default 200, max 200)"),
+			}),
+		},
+		ExploreOnly: false,
+		Handler: func(_ context.Context, input json.RawMessage) (string, error) {
+			var req struct {
+				TaskID int64  `json:"task_id"`
+				Scope  string `json:"scope"`
+				Limit  int    `json:"limit"`
+			}
+			if len(input) > 0 {
+				if err := json.Unmarshal(input, &req); err != nil {
+					return "", fmt.Errorf("invalid list_task_files input: %w", err)
+				}
+			}
+			effTaskID := tc.effectiveTaskID(req.TaskID)
+			taskDir := tc.taskDirFor(effTaskID)
+			if taskDir == "" {
+				return "", fmt.Errorf("task workspace directory is not configured")
+			}
+
+			limit := req.Limit
+			if limit <= 0 || limit > 200 {
+				limit = 200
+			}
+			scope := strings.ToLower(strings.TrimSpace(req.Scope))
+			if scope == "" {
+				scope = "all"
+			}
+
+			type fileEntry struct {
+				Scope   string `json:"scope"`
+				Path    string `json:"path"`
+				Size    int64  `json:"size"`
+				ModTime string `json:"mod_time"`
+			}
+			type scanRoot struct {
+				scope string
+				dir   string
+			}
+			var roots []scanRoot
+			addIf := func(want, dir string) {
+				if scope == "all" || scope == want {
+					roots = append(roots, scanRoot{scope: want, dir: dir})
+				}
+			}
+			addIf("samples", filepath.Join(taskDir, "samples"))
+			addIf("unpacked", filepath.Join(taskDir, "workspace", "unpacked"))
+			addIf("shared", filepath.Join(taskDir, "shared"))
+			addIf("deliverables", filepath.Join(taskDir, "deliverables"))
+
+			if scope == "all" || scope == "workers" {
+				if entries, err := os.ReadDir(taskDir); err == nil {
+					var workerDirs []string
+					for _, e := range entries {
+						if !e.IsDir() {
+							continue
+						}
+						name := e.Name()
+						if len(name) >= 2 && name[0] == 'i' {
+							if _, pErr := strconv.ParseInt(name[1:], 10, 64); pErr == nil {
+								workerDirs = append(workerDirs, name)
+							}
+						}
+					}
+					sort.Strings(workerDirs)
+					for _, wd := range workerDirs {
+						roots = append(roots, scanRoot{scope: wd, dir: filepath.Join(taskDir, wd)})
+					}
+				}
+			}
+
+			entries := make([]fileEntry, 0, 32)
+			truncated := false
+			for _, sr := range roots {
+				if truncated {
+					break
+				}
+				info, err := os.Stat(sr.dir)
+				if err != nil || !info.IsDir() {
+					continue
+				}
+				_ = filepath.WalkDir(sr.dir, func(p string, d fs.DirEntry, walkErr error) error {
+					if walkErr != nil || d.IsDir() {
+						return nil
+					}
+					if len(entries) >= limit {
+						truncated = true
+						return fs.SkipAll
+					}
+					rel, rErr := filepath.Rel(taskDir, p)
+					if rErr != nil {
+						return nil
+					}
+					fi, iErr := d.Info()
+					if iErr != nil {
+						return nil
+					}
+					entries = append(entries, fileEntry{
+						Scope:   sr.scope,
+						Path:    filepath.ToSlash(rel),
+						Size:    fi.Size(),
+						ModTime: fi.ModTime().UTC().Format(time.RFC3339),
+					})
+					return nil
+				})
+			}
+
+			return mustJSON(map[string]any{
+				"task_id":   effTaskID,
+				"task_dir":  taskDir,
+				"count":     len(entries),
+				"truncated": truncated,
+				"files":     entries,
 			}), nil
 		},
 	}

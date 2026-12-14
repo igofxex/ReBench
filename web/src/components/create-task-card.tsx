@@ -2,7 +2,7 @@
 
 import React, { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Activity, FileUp, Loader2, Plus, Upload } from "lucide-react";
+import { Activity, FileUp, Loader2, Plus, Upload, X } from "lucide-react";
 import { createTask } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
@@ -22,9 +22,38 @@ export function CreateTaskCard({
   const [goal, setGoal] = useState("");
   const [constraints, setConstraints] = useState("");
   const [autoStart, setAutoStart] = useState(true);
-  const [sampleFile, setSampleFile] = useState<File | null>(null);
+  const [sampleFiles, setSampleFiles] = useState<File[]>([]);
+  const [dragOver, setDragOver] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+
+  const appendFiles = (incoming: FileList | File[] | null) => {
+    if (!incoming || incoming.length === 0) return;
+    const arr = Array.from(incoming);
+    setSampleFiles((prev) => {
+      const seen = new Set(prev.map((f) => `${f.name}:${f.size}:${f.lastModified}`));
+      const next = [...prev];
+      for (const f of arr) {
+        const key = `${f.name}:${f.size}:${f.lastModified}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          next.push(f);
+        }
+      }
+      return next;
+    });
+  };
+
+  const removeFileAt = (idx: number) => {
+    setSampleFiles((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const clearFiles = () => {
+    setSampleFiles([]);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -40,12 +69,12 @@ export function CreateTaskCard({
         goal: goal.trim(),
         constraints: constraints.trim() || undefined,
         auto_start: autoStart,
-        sampleFile,
+        sampleFiles,
       });
       setTitle("");
       setGoal("");
       setConstraints("");
-      setSampleFile(null);
+      setSampleFiles([]);
       if (fileInputRef.current) {
         fileInputRef.current.value = "";
       }
@@ -125,38 +154,89 @@ export function CreateTaskCard({
         )}
 
         <div>
-          <label htmlFor="task-sample" className="mb-1.5 block text-xs font-medium text-foreground">
-            {t("tasks.form.sample")}
-          </label>
-          <div className="flex items-center gap-3 rounded-md border border-dashed border-border bg-muted/30 p-2.5">
+          <div className="mb-1.5 flex items-center justify-between gap-2">
+            <label htmlFor="task-sample" className="block text-xs font-medium text-foreground">
+              {t("tasks.form.sample")}
+            </label>
+            {sampleFiles.length > 0 && (
+              <button
+                type="button"
+                onClick={clearFiles}
+                className="font-mono text-[11px] text-muted-foreground hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+              >
+                {t("tasks.form.clearFiles")} ({sampleFiles.length})
+              </button>
+            )}
+          </div>
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragOver(true);
+            }}
+            onDragLeave={(e) => {
+              e.preventDefault();
+              setDragOver(false);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragOver(false);
+              appendFiles(e.dataTransfer.files);
+            }}
+            className={`rounded-lg border-2 border-dashed p-3 transition-colors space-y-2.5 ${
+              dragOver
+                ? "border-primary bg-primary/10"
+                : "border-border bg-muted/25 hover:border-ring/60"
+            }`}
+          >
             <input
               ref={fileInputRef}
               id="task-sample"
               type="file"
-              onChange={(e) => setSampleFile(e.target.files?.[0] ?? null)}
+              multiple
+              onChange={(e) => {
+                appendFiles(e.target.files);
+                e.target.value = "";
+              }}
               className="hidden"
             />
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-accent transition-colors cursor-pointer shrink-0"
-            >
-              <Upload className="h-3.5 w-3.5" />
-              {t("tasks.form.chooseFile")}
-            </button>
-            <div className="min-w-0 flex-1 font-mono text-xs">
-              {sampleFile ? (
-                <div className="flex items-center justify-between gap-2">
-                  <span className="truncate text-sky-600 dark:text-sky-400 flex items-center gap-1.5">
-                    <FileUp className="h-3.5 w-3.5 shrink-0" />
-                    {sampleFile.name}
-                  </span>
-                  <span className="text-muted-foreground shrink-0">{formatBytes(sampleFile.size)}</span>
-                </div>
-              ) : (
-                <span className="text-muted-foreground">{t("tasks.form.noFile")}</span>
-              )}
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-accent transition-colors cursor-pointer shrink-0"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                {t("tasks.form.chooseFile")}
+              </button>
+              <span className="min-w-0 flex-1 text-[11px] leading-relaxed text-muted-foreground">
+                {t("tasks.form.dropHint")}
+              </span>
             </div>
+
+            {sampleFiles.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pt-1 border-t border-border/60">
+                {sampleFiles.map((file, idx) => (
+                  <span
+                    key={`${file.name}-${file.size}-${file.lastModified}`}
+                    className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-teal-500/35 bg-background px-2 py-1 font-mono text-[11px] text-foreground"
+                  >
+                    <FileUp className="h-3 w-3 shrink-0 text-teal-600 dark:text-teal-400" />
+                    <span className="max-w-[180px] truncate" title={file.name}>
+                      {file.name}
+                    </span>
+                    <span className="shrink-0 text-[10px] text-muted-foreground">{formatBytes(file.size)}</span>
+                    <button
+                      type="button"
+                      onClick={() => removeFileAt(idx)}
+                      title="移除文件"
+                      className="ml-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 

@@ -3,22 +3,35 @@
 import React, { useMemo, useState } from "react";
 import {
   Anchor,
+  Archive,
   Binary,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Copy,
   Cpu,
+  Download,
+  Eye,
   FileCode2,
+  FileText,
+  FolderOpen,
   GitBranch,
   Hammer,
   Lightbulb,
+  List,
+  Loader2,
   Maximize2,
   Minimize2,
+  Network,
+  RefreshCw,
   Search,
   ShieldAlert,
   Target,
+  X,
   XCircle,
 } from "lucide-react";
+import { fetchDeliverableText, getDeliverableFileUrl, getDeliverablesZipUrl } from "@/lib/api";
 import { computeCoverage, extractNodeText, formatBytes, formatDateTime } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import type {
@@ -26,15 +39,21 @@ import type {
   AnalysisNode,
   BuildArtifact,
   CoverageStats,
+  DeliverableFile,
   GraphOverview,
   Sample,
   SymbolItem,
+  TaskDeliverablesResponse,
 } from "@/lib/types";
+import { IntentGraphView } from "./intent-graph-view";
+import { Markdown } from "./markdown";
 import { StatusBadge } from "./status-badge";
 
-type LeftTab = "graph" | "symbols" | "artifacts";
+type LeftTab = "graph" | "symbols" | "artifacts" | "deliverables";
+type DeliverableScope = "deliverables" | "shared" | "unpacked";
 
 interface LeftPaneProps {
+  taskId?: number | string;
   graph: GraphOverview | null;
   symbols: SymbolItem[];
   symbolsTotal: number;
@@ -44,6 +63,8 @@ interface LeftPaneProps {
   onSymbolKindChange: (kind: string) => void;
   onSymbolQueryChange: (q: string) => void;
   artifacts: BuildArtifact[];
+  deliverables?: TaskDeliverablesResponse | null;
+  onRefreshDeliverables?: () => void | Promise<void>;
   isMaximized?: boolean;
   onToggleMaximize?: () => void;
 }
@@ -51,6 +72,7 @@ interface LeftPaneProps {
 const SYMBOL_KINDS = ["", "function", "section", "string", "import", "export", "const", "struct", "module", "sample"];
 
 export function LeftPane({
+  taskId,
   graph,
   symbols,
   symbolsTotal,
@@ -60,13 +82,64 @@ export function LeftPane({
   onSymbolKindChange,
   onSymbolQueryChange,
   artifacts,
+  deliverables,
+  onRefreshDeliverables,
   isMaximized,
   onToggleMaximize,
 }: LeftPaneProps) {
   const { t } = useI18n();
   const [activeTab, setActiveTab] = useState<LeftTab>("graph");
+  const [graphView, setGraphView] = useState<"visual" | "list">("visual");
   const [selectedNodeId, setSelectedNodeId] = useState<number | null>(null);
   const [expandedArtifacts, setExpandedArtifacts] = useState<Record<number, boolean>>({});
+
+  // Deliverables state
+  const [delivScope, setDelivScope] = useState<DeliverableScope>("deliverables");
+  const [previewFile, setPreviewFile] = useState<{ file: DeliverableFile; scope: DeliverableScope } | null>(null);
+  const [previewText, setPreviewText] = useState<string>("");
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [copiedPreview, setCopiedPreview] = useState(false);
+
+  const effectiveTaskId = taskId ?? graph?.task?.id ?? 0;
+  const deliverableItems = deliverables?.deliverables ?? [];
+  const sharedItems = deliverables?.shared ?? [];
+  const unpackedItems = deliverables?.unpacked ?? [];
+  const totalDeliverablesCount = deliverableItems.length;
+
+  const activeScopeFiles: DeliverableFile[] =
+    delivScope === "shared" ? sharedItems : delivScope === "unpacked" ? unpackedItems : deliverableItems;
+
+  const handleOpenPreview = async (file: DeliverableFile, scope: DeliverableScope) => {
+    if (!effectiveTaskId) return;
+    if (previewFile?.file.path === file.path && previewFile?.scope === scope) {
+      setPreviewFile(null);
+      return;
+    }
+    setPreviewFile({ file, scope });
+    setPreviewText("");
+    setPreviewError(null);
+    setPreviewLoading(true);
+    try {
+      const text = await fetchDeliverableText(effectiveTaskId, file.path, scope);
+      setPreviewText(text);
+    } catch (err) {
+      setPreviewError(err instanceof Error ? err.message : "Failed to load file preview");
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const handleCopyPreview = async () => {
+    if (!previewText) return;
+    try {
+      await navigator.clipboard.writeText(previewText);
+      setCopiedPreview(true);
+      window.setTimeout(() => setCopiedPreview(false), 1500);
+    } catch {
+      // ignore
+    }
+  };
 
   const goals = useMemo(() => graph?.goals ?? [], [graph]);
   const runningIntents = useMemo(() => graph?.running_intents ?? [], [graph]);
@@ -157,6 +230,19 @@ export function LeftPane({
             <Hammer className="h-3.5 w-3.5" />
             {t("wb.left.tabArtifacts")} ({artifacts.length})
           </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab("deliverables")}
+            className={`flex shrink-0 items-center gap-1.5 rounded-t-md border-b-2 px-2.5 py-2 font-mono text-xs transition-colors cursor-pointer ${
+              activeTab === "deliverables"
+                ? "border-primary bg-background text-foreground font-semibold"
+                : "border-transparent text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            {t("wb.left.tabDeliverables")} ({totalDeliverablesCount})
+          </button>
         </div>
 
         {onToggleMaximize && (
@@ -175,23 +261,83 @@ export function LeftPane({
       <div className="flex-1 overflow-y-auto p-3 space-y-4">
         {activeTab === "graph" && (
           <>
-            {/* Constraints */}
-            {constraints.length > 0 && (
-              <div className="rounded-md border border-border bg-card p-2.5">
-                <div className="mb-1.5 flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-muted-foreground">
-                  <ShieldAlert className="h-3.5 w-3.5 text-amber-500" />
-                  {t("wb.left.constraints")} ({constraints.length})
-                </div>
-                <div className="space-y-1">
-                  {constraints.map((c) => (
-                    <div key={c.id} className="flex items-start gap-2 text-xs">
-                      <StatusBadge status={c.kind} className="shrink-0" />
-                      <span className="text-foreground">{c.text}</span>
-                    </div>
-                  ))}
-                </div>
+            {/* Visual Graph / List View Switcher */}
+            <div className="flex items-center justify-between gap-2">
+              <div className="inline-flex rounded-md border border-border bg-muted/40 p-0.5 font-mono text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setGraphView("visual")}
+                  className={`inline-flex items-center gap-1 rounded px-2.5 py-1 transition-colors cursor-pointer ${
+                    graphView === "visual"
+                      ? "bg-background text-foreground font-semibold shadow-2xs"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  <Network className="h-3 w-3 text-teal-600 dark:text-teal-400" />
+                  {t("wb.left.viewVisual")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGraphView("list")}
+                  className={`inline-flex items-center gap-1 rounded px-2.5 py-1 transition-colors cursor-pointer ${
+                    graphView === "list"
+                      ? "bg-background text-foreground font-semibold shadow-2xs"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  <List className="h-3 w-3" />
+                  {t("wb.left.viewList")}
+                </button>
               </div>
-            )}
+              <span className="font-mono text-[10px] text-muted-foreground">
+                {goals.length}G · {runningIntents.length + openIntents.length + doneIntents.length}I · {facts.length}F · {conclusions.length}C
+              </span>
+            </div>
+
+            {graphView === "visual" ? (
+              <>
+                {constraints.length > 0 && (
+                  <div className="rounded-md border border-border bg-card p-2.5">
+                    <div className="mb-1.5 flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-muted-foreground">
+                      <ShieldAlert className="h-3.5 w-3.5 text-amber-500" />
+                      {t("wb.left.constraints")} ({constraints.length})
+                    </div>
+                    <div className="space-y-1">
+                      {constraints.map((c) => (
+                        <div key={c.id} className="flex items-start gap-2 text-xs">
+                          <StatusBadge status={c.kind} className="shrink-0" />
+                          <span className="text-foreground">{c.text}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <IntentGraphView
+                  graph={graph}
+                  symbols={symbols}
+                  selectedNodeId={selectedNodeId}
+                  onSelectNode={setSelectedNodeId}
+                />
+              </>
+            ) : (
+              <>
+                {/* Constraints */}
+                {constraints.length > 0 && (
+                  <div className="rounded-md border border-border bg-card p-2.5">
+                    <div className="mb-1.5 flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-muted-foreground">
+                      <ShieldAlert className="h-3.5 w-3.5 text-amber-500" />
+                      {t("wb.left.constraints")} ({constraints.length})
+                    </div>
+                    <div className="space-y-1">
+                      {constraints.map((c) => (
+                        <div key={c.id} className="flex items-start gap-2 text-xs">
+                          <StatusBadge status={c.kind} className="shrink-0" />
+                          <span className="text-foreground">{c.text}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
             {/* Goals */}
             <GraphSection
@@ -318,6 +464,8 @@ export function LeftPane({
                 </div>
               )}
             </div>
+              </>
+            )}
           </>
         )}
 
@@ -575,6 +723,195 @@ export function LeftPane({
                   </div>
                 );
               })
+            )}
+          </div>
+        )}
+
+        {activeTab === "deliverables" && (
+          <div className="space-y-3">
+            {/* Top Action Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1 font-mono text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDelivScope("deliverables");
+                    setPreviewFile(null);
+                  }}
+                  className={`rounded-md border px-2 py-1 transition-colors cursor-pointer ${
+                    delivScope === "deliverables"
+                      ? "border-primary bg-primary text-primary-foreground font-semibold"
+                      : "border-border bg-card text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  deliverables/ ({deliverableItems.length})
+                </button>
+                {sharedItems.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDelivScope("shared");
+                      setPreviewFile(null);
+                    }}
+                    className={`rounded-md border px-2 py-1 transition-colors cursor-pointer ${
+                      delivScope === "shared"
+                        ? "border-primary bg-primary text-primary-foreground font-semibold"
+                        : "border-border bg-card text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    shared/ ({sharedItems.length})
+                  </button>
+                )}
+                {unpackedItems.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDelivScope("unpacked");
+                      setPreviewFile(null);
+                    }}
+                    className={`rounded-md border px-2 py-1 transition-colors cursor-pointer ${
+                      delivScope === "unpacked"
+                        ? "border-primary bg-primary text-primary-foreground font-semibold"
+                        : "border-border bg-card text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    unpacked/ ({unpackedItems.length})
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {onRefreshDeliverables && (
+                  <button
+                    type="button"
+                    onClick={() => void onRefreshDeliverables()}
+                    title={t("common.refresh")}
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  </button>
+                )}
+                {effectiveTaskId && totalDeliverablesCount > 0 && (
+                  <a
+                    href={getDeliverablesZipUrl(effectiveTaskId)}
+                    download
+                    className="inline-flex items-center gap-1.5 rounded-md bg-primary px-2.5 py-1 font-mono text-[11px] font-semibold text-primary-foreground hover:opacity-90 transition-opacity"
+                  >
+                    <Archive className="h-3.5 w-3.5" />
+                    {t("wb.left.downloadAllZip")}
+                  </a>
+                )}
+              </div>
+            </div>
+
+            {/* File List */}
+            {activeScopeFiles.length === 0 ? (
+              <div className="rounded-md border border-dashed border-border bg-card p-6 text-center font-mono text-xs text-muted-foreground">
+                {t("wb.left.deliverablesEmpty")}
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {activeScopeFiles.map((file) => {
+                  const isPreviewing = previewFile?.file.path === file.path && previewFile?.scope === delivScope;
+                  return (
+                    <div
+                      key={`${delivScope}:${file.path}`}
+                      className={`rounded-md border p-2.5 transition-colors ${
+                        isPreviewing ? "border-teal-500/60 bg-teal-500/5" : "border-border bg-card"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                          <FileText className="h-3.5 w-3.5 shrink-0 text-teal-600 dark:text-teal-400" />
+                          <div className="min-w-0">
+                            <div className="truncate font-mono text-xs font-medium text-foreground" title={file.path}>
+                              {file.name || file.path}
+                            </div>
+                            <div className="flex items-center gap-2 font-mono text-[10px] text-muted-foreground">
+                              {file.path !== file.name && <span className="truncate max-w-[160px]">{file.path}</span>}
+                              <span>{formatBytes(file.size)}</span>
+                              {file.mod_time && <span>{formatDateTime(file.mod_time)}</span>}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1">
+                          {file.previewable && !file.is_dir && (
+                            <button
+                              type="button"
+                              onClick={() => void handleOpenPreview(file, delivScope)}
+                              className={`inline-flex items-center gap-1 rounded border px-2 py-1 font-mono text-[10px] transition-colors cursor-pointer ${
+                                isPreviewing
+                                  ? "border-teal-500/50 bg-teal-500/15 text-teal-700 dark:text-teal-300"
+                                  : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
+                              }`}
+                            >
+                              <Eye className="h-3 w-3" />
+                              {t("wb.left.preview")}
+                            </button>
+                          )}
+                          {!file.is_dir && effectiveTaskId && (
+                            <a
+                              href={getDeliverableFileUrl(effectiveTaskId, file.path, delivScope, true)}
+                              download={file.name}
+                              className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-1 font-mono text-[10px] text-foreground hover:bg-accent transition-colors"
+                            >
+                              <Download className="h-3 w-3" />
+                              {t("wb.left.download")}
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Inline Preview Viewer */}
+            {previewFile && (
+              <div className="rounded-lg border border-teal-500/40 bg-card shadow-xs overflow-hidden">
+                <div className="flex items-center justify-between gap-2 border-b border-border bg-muted/40 px-3 py-2 font-mono text-[11px]">
+                  <span className="truncate font-semibold text-foreground">{previewFile.file.path}</span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {previewText && (
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyPreview()}
+                        className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-0.5 text-[10px] hover:bg-accent cursor-pointer"
+                      >
+                        {copiedPreview ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                        {copiedPreview ? t("report.copied") : "Copy"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setPreviewFile(null)}
+                      className="inline-flex h-5 w-5 items-center justify-center rounded border border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+                <div className="max-h-80 overflow-auto p-3">
+                  {previewLoading ? (
+                    <div className="flex items-center gap-2 py-6 justify-center font-mono text-xs text-muted-foreground">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+                      {t("common.loading")}
+                    </div>
+                  ) : previewError ? (
+                    <div className="rounded border border-rose-500/40 bg-rose-500/10 p-2 font-mono text-xs text-rose-700 dark:text-rose-300">
+                      {previewError}
+                    </div>
+                  ) : previewFile.file.name.toLowerCase().endsWith(".md") ? (
+                    <Markdown text={previewText} compact />
+                  ) : (
+                    <pre className="font-mono text-[11px] leading-relaxed text-foreground whitespace-pre-wrap [overflow-wrap:anywhere]">
+                      {previewText}
+                    </pre>
+                  )}
+                </div>
+              </div>
             )}
           </div>
         )}

@@ -11,8 +11,10 @@ import {
   RefreshCw,
   RotateCw,
   ShieldCheck,
+  Upload,
 } from "lucide-react";
 import {
+  cancelClaudeCodeChat,
   controlTask,
   decideInterceptPending,
   getActivityHistory,
@@ -25,10 +27,12 @@ import {
   getTaskSymbols,
   listInterceptAudit,
   listInterceptPending,
-  sendClaudeCodeChat,
+  listTaskDeliverables,
+  sendClaudeCodeChatAsync,
   sendTaskChat,
   steerTaskIntent,
   updateSettings,
+  uploadTaskSamples,
 } from "@/lib/api";
 import { getCached, isPageVisible, setCached } from "@/lib/cache";
 import { computeCoverage } from "@/lib/format";
@@ -47,6 +51,7 @@ import type {
   StreamProgress,
   SymbolItem,
   Task,
+  TaskDeliverablesResponse,
 } from "@/lib/types";
 import { CenterPane } from "./center-pane";
 import { LeftPane } from "./left-pane";
@@ -69,11 +74,15 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
   const [symbolQuery, setSymbolQuery] = useState<string>("");
 
   const [artifacts, setArtifacts] = useState<BuildArtifact[]>(() => getCached<BuildArtifact[]>(`wb_${taskId}_arts`, 20_000)?.data ?? []);
+  const [deliverables, setDeliverables] = useState<TaskDeliverablesResponse | null>(null);
+  const [uploadingSamples, setUploadingSamples] = useState(false);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const [pendingItems, setPendingItems] = useState<InterceptPending[]>([]);
   const [auditItems, setAuditItems] = useState<InterceptAudit[]>([]);
   const [chatAgentMode, setChatAgentMode] = useState<"claudecode" | "mainagent">("claudecode");
   const [claudeTurns, setClaudeTurns] = useState<ChatTurn[]>([]);
   const [claudeBusy, setClaudeBusy] = useState<boolean>(false);
+  const [claudeCancelling, setClaudeCancelling] = useState<boolean>(false);
   const [mainTurns, setMainTurns] = useState<ChatTurn[]>([]);
   const [liveClaudeTrace, setLiveClaudeTrace] = useState<LiveChatSnapshot | null>(null);
   const [liveMainTrace, setLiveMainTrace] = useState<LiveChatSnapshot | null>(null);
@@ -209,20 +218,31 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
     [taskId],
   );
 
+  const refreshDeliverables = useCallback(async () => {
+    try {
+      const data = await listTaskDeliverables(taskId);
+      setDeliverables(data);
+    } catch {
+      // ignore transient error
+    }
+  }, [taskId]);
+
   const refreshAllData = useCallback(async () => {
     try {
-      const [taskData, graphData, artifactsData, pendingData, auditData] = await Promise.all([
+      const [taskData, graphData, artifactsData, pendingData, auditData, delivData] = await Promise.all([
         getTask(taskId),
         getTaskGraph(taskId),
         getTaskArtifacts(taskId),
         listInterceptPending(taskId),
         listInterceptAudit(taskId),
+        listTaskDeliverables(taskId).catch(() => null),
       ]);
       setTask(taskData);
       setGraph(graphData);
       setArtifacts(artifactsData);
       setPendingItems(pendingData);
       setAuditItems(auditData);
+      if (delivData) setDeliverables(delivData);
       setCached(`wb_${taskId}_task`, taskData);
       setCached(`wb_${taskId}_graph`, graphData);
       setCached(`wb_${taskId}_arts`, artifactsData);
@@ -289,9 +309,15 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
         .then((res) => {
           setClaudeBusy(res.busy);
           if (res.live?.busy) {
-            setLiveClaudeTrace((prev) => prev ?? res.live ?? null);
+            setLiveClaudeTrace((prev) => {
+              if (!prev || (res.live!.updated_at || 0) >= (prev.updated_at || 0)) {
+                return res.live!;
+              }
+              return prev;
+            });
           } else if (!res.busy) {
             setLiveClaudeTrace(null);
+            setClaudeCancelling(false);
           }
           setClaudeTurns(
             res.messages.map((m) => ({
@@ -427,6 +453,26 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
           }
           if (ev.worker === "claudecode") {
             setLiveClaudeTrace((prev) => applyStreamProgress(prev, ev));
+            if (ev.kind === "done" || ev.kind === "error" || ev.kind === "cancelled") {
+              setClaudeBusy(false);
+              setClaudeCancelling(false);
+              void getClaudeCodeThread(taskId)
+                .then((res) => {
+                  setClaudeTurns(
+                    res.messages.map((m) => ({
+                      id: `cc-${m.id}`,
+                      role: m.role === "assistant" ? "assistant" : "user",
+                      content: m.content,
+                      timestamp: m.created_at,
+                      trace: (m.metadata as ChatTurnTrace | undefined) ?? undefined,
+                    })),
+                  );
+                })
+                .catch(() => {});
+              scheduleDataRefresh();
+            } else {
+              setClaudeBusy(true);
+            }
           } else if (ev.worker === "mainagent") {
             setLiveMainTrace((prev) => applyStreamProgress(prev, ev));
           }
@@ -557,6 +603,32 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
     await refreshInterceptOnly();
   };
 
+  const handleCancelClaude = async () => {
+    if (claudeCancelling) return;
+    setClaudeCancelling(true);
+    try {
+      await cancelClaudeCodeChat(Number(taskId));
+    } catch (err) {
+      setControlError(err instanceof Error ? err.message : "Failed to cancel Claude Code");
+      setClaudeCancelling(false);
+    }
+  };
+
+  const handleUploadMoreSamples = async (files: FileList | null) => {
+    if (!files || files.length === 0 || uploadingSamples) return;
+    setUploadingSamples(true);
+    setControlError(null);
+    try {
+      await uploadTaskSamples(taskId, Array.from(files));
+      await refreshAllData();
+    } catch (err) {
+      setControlError(err instanceof Error ? err.message : "Failed to upload files");
+    } finally {
+      setUploadingSamples(false);
+      if (uploadInputRef.current) uploadInputRef.current.value = "";
+    }
+  };
+
   const handleSendChat = async (message: string) => {
     const modeAtSend = chatAgentMode;
     const setter = modeAtSend === "claudecode" ? setClaudeTurns : setMainTurns;
@@ -580,9 +652,10 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
       started_at: Date.now(),
       updated_at: Date.now(),
     });
-    try {
-      if (modeAtSend === "claudecode") {
-        const res = await sendClaudeCodeChat(message, Number(taskId));
+
+    if (modeAtSend === "claudecode") {
+      try {
+        const res = await sendClaudeCodeChatAsync(message, Number(taskId));
         if (res.messages && res.messages.length > 0) {
           setClaudeTurns(
             res.messages.map((m) => ({
@@ -593,32 +666,52 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
               trace: (m.metadata as ChatTurnTrace | undefined) ?? undefined,
             })),
           );
-        } else {
-          setClaudeTurns((prev) => [
-            ...prev,
-            {
-              id: `cc-a-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-              role: "assistant",
-              content: res.reply,
-              timestamp: new Date().toISOString(),
-            },
-          ]);
         }
-      } else {
-        const res = await sendTaskChat(taskId, message);
-        setMainTurns((prev) => [
-          ...prev,
-          {
-            id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-            role: "assistant",
-            content: res.reply,
-            timestamp: new Date().toISOString(),
-          },
-        ]);
+        if (res.accepted || res.busy) {
+          setClaudeBusy(true);
+        } else {
+          if (res.reply && (!res.messages || res.messages.length === 0)) {
+            setClaudeTurns((prev) => [
+              ...prev,
+              {
+                id: `cc-a-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                role: "assistant",
+                content: res.reply!,
+                timestamp: new Date().toISOString(),
+              },
+            ]);
+          }
+          setClaudeBusy(false);
+          setLiveClaudeTrace(null);
+          await refreshAllData();
+        }
+      } catch (err) {
+        const thread = await getClaudeCodeThread(taskId).catch(() => null);
+        if (thread?.busy) {
+          setClaudeBusy(true);
+          if (thread.live?.busy) setLiveClaudeTrace(thread.live);
+        } else {
+          setLiveClaudeTrace(null);
+          throw err;
+        }
       }
+      return;
+    }
+
+    try {
+      const res = await sendTaskChat(taskId, message);
+      setMainTurns((prev) => [
+        ...prev,
+        {
+          id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          role: "assistant",
+          content: res.reply,
+          timestamp: new Date().toISOString(),
+        },
+      ]);
       await refreshAllData();
     } finally {
-      setLive(null);
+      setLiveMainTrace(null);
     }
   };
 
@@ -754,6 +847,23 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
               {t("tasks.ctrl.resume")}
             </button>
 
+            <input
+              ref={uploadInputRef}
+              type="file"
+              multiple
+              onChange={(e) => void handleUploadMoreSamples(e.target.files)}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={uploadingSamples}
+              onClick={() => uploadInputRef.current?.click()}
+              className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-foreground hover:bg-accent disabled:opacity-50 cursor-pointer"
+            >
+              {uploadingSamples ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+              {uploadingSamples ? t("wb.uploading") : t("wb.uploadMore")}
+            </button>
+
             <Link
               href={`/tasks/report?id=${task?.id ?? taskId}`}
               className="inline-flex items-center gap-1 rounded-md bg-primary px-2.5 py-1 text-primary-foreground font-semibold hover:opacity-90 transition-opacity"
@@ -805,6 +915,7 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
             }`}
           >
             <LeftPane
+              taskId={task?.id ?? taskId}
               graph={graph}
               symbols={symbols}
               symbolsTotal={symbolsTotal}
@@ -814,6 +925,8 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
               onSymbolKindChange={setSymbolKind}
               onSymbolQueryChange={setSymbolQuery}
               artifacts={artifacts}
+              deliverables={deliverables}
+              onRefreshDeliverables={refreshDeliverables}
               isMaximized={focusedPane === "left"}
               onToggleMaximize={() => toggleFocus("left")}
             />
@@ -884,6 +997,8 @@ export function TaskWorkbench({ taskId }: { taskId: string }) {
               openIntents={graph?.open_intents ?? []}
               onDecideIntercept={handleDecideIntercept}
               onSendChat={handleSendChat}
+              onCancelChat={handleCancelClaude}
+              chatCancelling={claudeCancelling}
               onSteerIntent={handleSteerIntent}
               chatTurns={chatAgentMode === "claudecode" ? claudeTurns : mainTurns}
               chatMode={chatAgentMode}

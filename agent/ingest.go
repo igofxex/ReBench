@@ -1,30 +1,41 @@
 package agent
 
 import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"debug/elf"
 	"debug/pe"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
-	"fmt"
+	"unicode/utf8"
 
 	"rebench/db"
 	"rebench/sandbox"
 )
 
 const (
-	maxIngestStrings   = 300
-	maxIngestFunctions = 1000
-	ingestToolTimeout  = 10 * time.Second
+	maxIngestStrings     = 300
+	maxIngestFunctions   = 1000
+	ingestToolTimeout    = 10 * time.Second
+	maxScriptInspectSize = 2 * 1024 * 1024 // 2MB
+	maxArchiveTotalBytes = 512 * 1024 * 1024
+	maxArchiveFiles      = 4000
+	maxExtractedPreview  = 80
+	maxArchiveSymbols    = 120
 )
 
 type parsedSection struct {
@@ -51,9 +62,34 @@ type parsedString struct {
 	VAStart string
 }
 
-// IngestSample analyzes a binary sample at samplePath using file/readelf/nm/objdump/strings
-// (with Go debug/elf + debug/pe fallbacks when CLI tools are absent), and persists the
-// Sample plus hierarchical Symbol rows (sample -> section -> function/string) to PostgreSQL.
+type unpackedFileInfo struct {
+	RelPath   string `json:"path"`
+	SizeBytes int64  `json:"size_bytes"`
+	IsBinary  bool   `json:"is_binary,omitempty"`
+}
+
+type unpackResult struct {
+	UnpackedDir      string             `json:"unpacked_dir"`
+	TotalFiles       int                `json:"extracted_files_count"`
+	TotalBytes       int64              `json:"extracted_total_bytes"`
+	Preview          []unpackedFileInfo `json:"extracted_preview"`
+	DetectedBinaries []string           `json:"detected_binaries"`
+	AllFiles         []unpackedFileInfo `json:"-"`
+	Error            string             `json:"unpack_error,omitempty"`
+}
+
+type analyzedSample struct {
+	Sample   db.Sample
+	Category string
+	Sections []parsedSection
+	Funcs    []parsedFunction
+	Strings  []parsedString
+	Unpack   *unpackResult
+	Meta     map[string]any
+}
+
+// IngestSample analyzes any sample (native binary, archive, package/installer, script, or document)
+// at samplePath and persists the Sample plus hierarchical Symbol rows to PostgreSQL.
 func IngestSample(ctx context.Context, store *db.DB, taskID int64, samplePath, originalName string) (db.Sample, []db.Symbol, error) {
 	if store == nil {
 		return db.Sample{}, nil, fmt.Errorf("store is required")
@@ -79,77 +115,12 @@ func IngestSample(ctx context.Context, store *db.DB, taskID int64, samplePath, o
 		originalName = filepath.Base(absPath)
 	}
 
-	sample := db.Sample{
-		TaskID:    taskID,
-		Name:      originalName,
-		SHA256:    hashHex,
-		Format:    "unknown",
-		Arch:      "unknown",
-		Bits:      64,
-		SizeBytes: info.Size(),
-		FilePath:  absPath,
+	analyzed, err := analyzeSample(ctx, taskID, absPath, originalName, info.Size(), hashHex)
+	if err != nil {
+		return db.Sample{}, nil, err
 	}
 
-	fileDesc := runIngestCmd(ctx, "file", "-b", absPath)
-	if fileDesc != "" {
-		applyFileOutput(&sample, fileDesc)
-	}
-
-	readelfHdr := runIngestCmd(ctx, "readelf", "-h", "-W", absPath)
-	if readelfHdr != "" {
-		applyReadelfHeader(&sample, readelfHdr)
-	}
-
-	var sections []parsedSection
-	if readelfSec := runIngestCmd(ctx, "readelf", "-S", "-W", absPath); readelfSec != "" {
-		sections = parseReadelfSections(readelfSec, &sample)
-	}
-
-	// Fallback / supplement via Go stdlib debug/elf or debug/pe.
-	if sample.Format == "unknown" || len(sections) == 0 || sample.EntryVA == "" {
-		supplementFromStdlib(absPath, &sample, &sections)
-	}
-
-	var funcs []parsedFunction
-	if nmOut := runIngestCmd(ctx, "nm", "-C", "--defined-only", absPath); nmOut != "" {
-		funcs = parseNmFunctions(nmOut)
-	}
-	if len(funcs) == 0 {
-		funcs = fallbackELFFunctions(absPath)
-	}
-	// When stripped or no symbols were found by nm, scan objdump -d for function entry prologues.
-	if len(funcs) == 0 || sample.Stripped {
-		if objOut := runIngestCmd(ctx, "objdump", "-d", absPath); objOut != "" {
-			scanned := scanObjdumpPrologues(objOut, sample.EntryVA)
-			if len(scanned) > 0 {
-				funcs = mergeFunctions(funcs, scanned)
-			}
-		}
-	}
-	if len(funcs) > maxIngestFunctions {
-		funcs = funcs[:maxIngestFunctions]
-	}
-
-	var strs []parsedString
-	if strOut := runIngestCmd(ctx, "strings", "-tx", "-n", "5", absPath); strOut != "" {
-		strs = parseStringsOutput(strOut, sections)
-	} else {
-		strs = extractStringsFallback(absPath, sections)
-	}
-	if len(strs) > maxIngestStrings {
-		strs = strs[:maxIngestStrings]
-	}
-
-	metaMap := map[string]any{
-		"file_desc":     strings.TrimSpace(fileDesc),
-		"section_count": len(sections),
-		"func_count":    len(funcs),
-		"string_count":  len(strs),
-	}
-	metaBytes, _ := json.Marshal(metaMap)
-	sample.Metadata = metaBytes
-
-	savedSample, err := store.UpsertSample(ctx, sample)
+	savedSample, err := store.UpsertSample(ctx, analyzed.Sample)
 	if err != nil {
 		return db.Sample{}, nil, err
 	}
@@ -163,7 +134,7 @@ func IngestSample(ctx context.Context, store *db.DB, taskID int64, samplePath, o
 			VAStart:   savedSample.EntryVA,
 			SizeBytes: savedSample.SizeBytes,
 			DedupKey:  "sample:" + savedSample.SHA256,
-			Metadata:  metaBytes,
+			Metadata:  analyzed.Sample.Metadata,
 		},
 	})
 	if err != nil {
@@ -172,11 +143,11 @@ func IngestSample(ctx context.Context, store *db.DB, taskID int64, samplePath, o
 	rootID := rootBatch[0].ID
 	allSaved := append([]db.Symbol{}, rootBatch...)
 
-	// Step 2: Upsert section symbols under rootID.
-	secIDByIndex := make(map[int]int64, len(sections))
-	if len(sections) > 0 {
-		secSyms := make([]db.Symbol, 0, len(sections))
-		for _, sec := range sections {
+	// Step 2: Upsert section symbols under rootID (native binaries).
+	secIDByIndex := make(map[int]int64, len(analyzed.Sections))
+	if len(analyzed.Sections) > 0 {
+		secSyms := make([]db.Symbol, 0, len(analyzed.Sections))
+		for _, sec := range analyzed.Sections {
 			secMeta, _ := json.Marshal(map[string]any{
 				"offset": fmt.Sprintf("0x%x", sec.Offset),
 				"flags":  sec.Flags,
@@ -203,10 +174,22 @@ func IngestSample(ctx context.Context, store *db.DB, taskID int64, samplePath, o
 		allSaved = append(allSaved, savedSecs...)
 	}
 
+	// Step 2b: Upsert discovered archive files as module symbols under rootID.
+	if analyzed.Unpack != nil && len(analyzed.Unpack.AllFiles) > 0 {
+		archiveSyms := buildArchiveFileSymbols(savedSample.ID, rootID, analyzed.Unpack)
+		if len(archiveSyms) > 0 {
+			savedFiles, err := store.UpsertSymbols(ctx, savedSample.ID, archiveSyms)
+			if err != nil {
+				return savedSample, allSaved, fmt.Errorf("upsert archive file symbols: %w", err)
+			}
+			allSaved = append(allSaved, savedFiles...)
+		}
+	}
+
 	// Step 3: Upsert function & string symbols linked to their containing section (else rootID).
-	childSyms := make([]db.Symbol, 0, len(funcs)+len(strs))
-	for _, fn := range funcs {
-		parentID := findSectionByVA(sections, secIDByIndex, fn.VAVal)
+	childSyms := make([]db.Symbol, 0, len(analyzed.Funcs)+len(analyzed.Strings))
+	for _, fn := range analyzed.Funcs {
+		parentID := findSectionByVA(analyzed.Sections, secIDByIndex, fn.VAVal)
 		if parentID == nil {
 			parentID = &rootID
 		}
@@ -221,8 +204,8 @@ func IngestSample(ctx context.Context, store *db.DB, taskID int64, samplePath, o
 			DedupKey:  fmt.Sprintf("function:%s:%s", fn.VAStart, fn.Name),
 		})
 	}
-	for _, st := range strs {
-		parentID := findSectionByOffset(sections, secIDByIndex, st.Offset)
+	for _, st := range analyzed.Strings {
+		parentID := findSectionByOffset(analyzed.Sections, secIDByIndex, st.Offset)
 		if parentID == nil {
 			parentID = &rootID
 		}
@@ -233,6 +216,10 @@ func IngestSample(ctx context.Context, store *db.DB, taskID int64, samplePath, o
 		strMeta, _ := json.Marshal(map[string]any{
 			"file_offset": fmt.Sprintf("0x%x", st.Offset),
 		})
+		dedupKey := fmt.Sprintf("string:0x%x", st.Offset)
+		if strings.HasPrefix(va, "line:") {
+			dedupKey = fmt.Sprintf("string:%s:%s", va, truncateText(st.Value, 64))
+		}
 		childSyms = append(childSyms, db.Symbol{
 			SampleID:  savedSample.ID,
 			ParentID:  parentID,
@@ -241,7 +228,7 @@ func IngestSample(ctx context.Context, store *db.DB, taskID int64, samplePath, o
 			VAStart:   va,
 			SizeBytes: int64(len(st.Value)),
 			Signature: st.Value,
-			DedupKey:  fmt.Sprintf("string:0x%x", st.Offset),
+			DedupKey:  dedupKey,
 			Metadata:  strMeta,
 		})
 	}
@@ -255,6 +242,898 @@ func IngestSample(ctx context.Context, store *db.DB, taskID int64, samplePath, o
 	}
 
 	return savedSample, allSaved, nil
+}
+
+// analyzeSample performs format detection, binary/archive/script extraction, and metadata assembly
+// without touching the database (making the full pipeline directly unit-testable).
+func analyzeSample(ctx context.Context, taskID int64, absPath, originalName string, sizeBytes int64, hashHex string) (analyzedSample, error) {
+	sample := db.Sample{
+		TaskID:    taskID,
+		Name:      originalName,
+		SHA256:    hashHex,
+		Format:    "unknown",
+		Arch:      "noarch",
+		Bits:      0,
+		SizeBytes: sizeBytes,
+		FilePath:  absPath,
+	}
+
+	fileDesc := strings.TrimSpace(runIngestCmd(ctx, "file", "-b", absPath))
+	format, category := detectSampleFormat(absPath, originalName, fileDesc)
+	sample.Format = format
+
+	metaMap := map[string]any{
+		"file_desc": fileDesc,
+		"category":  category,
+	}
+
+	var sections []parsedSection
+	var funcs []parsedFunction
+	var strs []parsedString
+	var unpackRes *unpackResult
+
+	switch category {
+	case "binary":
+		sample.Arch = "unknown"
+		sample.Bits = 64
+		if fileDesc != "" {
+			applyFileOutput(&sample, fileDesc)
+		}
+		if sample.Format == "ELF" || sample.Format == "unknown" {
+			if readelfHdr := runIngestCmd(ctx, "readelf", "-h", "-W", absPath); readelfHdr != "" {
+				applyReadelfHeader(&sample, readelfHdr)
+			}
+			if readelfSec := runIngestCmd(ctx, "readelf", "-S", "-W", absPath); readelfSec != "" {
+				sections = parseReadelfSections(readelfSec, &sample)
+			}
+		}
+
+		// Fallback / supplement via Go stdlib debug/elf or debug/pe.
+		if sample.Format == "unknown" || len(sections) == 0 || sample.EntryVA == "" {
+			supplementFromStdlib(absPath, &sample, &sections)
+		}
+
+		if nmOut := runIngestCmd(ctx, "nm", "-C", "--defined-only", absPath); nmOut != "" {
+			funcs = parseNmFunctions(nmOut)
+		}
+		if len(funcs) == 0 {
+			funcs = fallbackELFFunctions(absPath)
+		}
+		// When stripped or no symbols were found by nm, scan objdump -d for function entry prologues.
+		if len(funcs) == 0 || sample.Stripped {
+			if objOut := runIngestCmd(ctx, "objdump", "-d", absPath); objOut != "" {
+				scanned := scanObjdumpPrologues(objOut, sample.EntryVA)
+				if len(scanned) > 0 {
+					funcs = mergeFunctions(funcs, scanned)
+				}
+			}
+		}
+		if len(funcs) > maxIngestFunctions {
+			funcs = funcs[:maxIngestFunctions]
+		}
+
+		if strOut := runIngestCmd(ctx, "strings", "-tx", "-n", "5", absPath); strOut != "" {
+			strs = parseStringsOutput(strOut, sections)
+		} else {
+			strs = extractStringsFallback(absPath, sections)
+		}
+		if len(strs) > maxIngestStrings {
+			strs = strs[:maxIngestStrings]
+		}
+
+		// Record PE installer / .NET hints if present in file(1) output.
+		if sample.Format == "PE" && fileDesc != "" {
+			lowerDesc := strings.ToLower(fileDesc)
+			switch {
+			case strings.Contains(lowerDesc, "mono/.net") || strings.Contains(lowerDesc, ".net assembly"):
+				metaMap["runtime_hint"] = "dotnet"
+			case strings.Contains(lowerDesc, "nullsoft") || strings.Contains(lowerDesc, "nsis"):
+				metaMap["installer_hint"] = "nsis"
+			case strings.Contains(lowerDesc, "inno setup"):
+				metaMap["installer_hint"] = "inno"
+			}
+		}
+
+	case "archive":
+		sample.Bits = 0
+		sample.Arch = "noarch"
+		destDir := resolveUnpackDir(absPath, originalName)
+		res, unpackErr := unpackArchiveSafely(ctx, absPath, format, destDir)
+		unpackRes = &res
+		metaMap["unpacked_dir"] = res.UnpackedDir
+		metaMap["extracted_files_count"] = res.TotalFiles
+		metaMap["extracted_total_bytes"] = res.TotalBytes
+		metaMap["extracted_preview"] = res.Preview
+		metaMap["detected_binaries"] = res.DetectedBinaries
+		if unpackErr != nil {
+			res.Error = unpackErr.Error()
+			metaMap["unpack_error"] = unpackErr.Error()
+		}
+
+	case "script", "text":
+		sample.Bits = 0
+		sample.Arch = "noarch"
+		if sizeBytes <= maxScriptInspectSize {
+			shebang, urls, scriptFuncs, scriptStrs := extractScriptMetadata(absPath, format)
+			funcs = scriptFuncs
+			strs = scriptStrs
+			if shebang != "" {
+				metaMap["shebang"] = shebang
+			}
+			if len(urls) > 0 {
+				metaMap["urls"] = urls
+			}
+		}
+
+	case "package":
+		sample.Bits = 0
+		sample.Arch = "noarch"
+		if strOut := runIngestCmd(ctx, "strings", "-tx", "-n", "6", absPath); strOut != "" {
+			strs = parseStringsOutput(strOut, nil)
+		} else if sizeBytes <= maxScriptInspectSize {
+			strs = extractStringsFallback(absPath, nil)
+		}
+		if len(strs) > maxIngestStrings {
+			strs = strs[:maxIngestStrings]
+		}
+
+	default:
+		sample.Bits = 0
+		sample.Arch = "noarch"
+		if sizeBytes <= maxScriptInspectSize {
+			strs = extractStringsFallback(absPath, nil)
+			if len(strs) > maxIngestStrings {
+				strs = strs[:maxIngestStrings]
+			}
+		}
+	}
+
+	metaMap["section_count"] = len(sections)
+	metaMap["func_count"] = len(funcs)
+	metaMap["string_count"] = len(strs)
+
+	metaBytes, _ := json.Marshal(metaMap)
+	sample.Metadata = metaBytes
+
+	return analyzedSample{
+		Sample:   sample,
+		Category: category,
+		Sections: sections,
+		Funcs:    funcs,
+		Strings:  strs,
+		Unpack:   unpackRes,
+		Meta:     metaMap,
+	}, nil
+}
+
+// detectSampleFormat classifies any file using magic bytes, filename extension, shebang, and file(1) output.
+func detectSampleFormat(absPath, originalName, fileDesc string) (format string, category string) {
+	header := readMagicHeader(absPath, 512)
+	lowerName := strings.ToLower(originalName)
+	if lowerName == "" {
+		lowerName = strings.ToLower(filepath.Base(absPath))
+	}
+	ext := strings.ToLower(filepath.Ext(lowerName))
+
+	// 1. Magic bytes detection (highest priority for binary & archive formats).
+	if len(header) >= 4 && bytes.Equal(header[:4], []byte{0x7f, 'E', 'L', 'F'}) {
+		return "ELF", "binary"
+	}
+	if len(header) >= 2 && header[0] == 'M' && header[1] == 'Z' {
+		if pf, err := pe.Open(absPath); err == nil {
+			_ = pf.Close()
+			return "PE", "binary"
+		}
+		if ext == ".exe" || ext == ".dll" || ext == ".sys" || ext == ".ocx" || ext == ".scr" {
+			return "PE", "binary"
+		}
+	}
+	if isMachOMagic(header) {
+		return "Mach-O", "binary"
+	}
+	// ZIP / APK / JAR / IPA magic
+	if len(header) >= 4 && header[0] == 'P' && header[1] == 'K' &&
+		((header[2] == 0x03 && header[3] == 0x04) || (header[2] == 0x05 && header[3] == 0x06) || (header[2] == 0x07 && header[3] == 0x08)) {
+		switch ext {
+		case ".apk":
+			return "APK", "archive"
+		case ".jar":
+			return "JAR", "archive"
+		case ".ipa":
+			return "IPA", "archive"
+		default:
+			return "ZIP", "archive"
+		}
+	}
+	// GZIP / TAR.GZ / TGZ magic
+	if len(header) >= 2 && header[0] == 0x1f && header[1] == 0x8b {
+		if strings.HasSuffix(lowerName, ".tar.gz") || ext == ".tgz" {
+			return "TAR.GZ", "archive"
+		}
+		return "GZIP", "archive"
+	}
+	// TAR magic ("ustar" at offset 257)
+	if len(header) >= 262 && bytes.Equal(header[257:262], []byte("ustar")) {
+		return "TAR", "archive"
+	}
+	// 7Z magic
+	if len(header) >= 6 && bytes.Equal(header[:6], []byte{'7', 'z', 0xbc, 0xaf, 0x27, 0x1c}) {
+		return "7Z", "archive"
+	}
+	// RAR magic ("Rar!\x1a\x07")
+	if len(header) >= 6 && bytes.Equal(header[:6], []byte{'R', 'a', 'r', '!', 0x1a, 0x07}) {
+		return "RAR", "archive"
+	}
+	// RPM magic
+	if len(header) >= 4 && bytes.Equal(header[:4], []byte{0xed, 0xab, 0xee, 0xdb}) {
+		return "RPM", "package"
+	}
+	// DEB magic ("!<arch>\n")
+	if len(header) >= 8 && bytes.Equal(header[:8], []byte("!<arch>\n")) && (ext == ".deb" || bytes.Contains(header, []byte("debian-binary"))) {
+		return "DEB", "package"
+	}
+	// MSI OLE Compound File magic
+	if len(header) >= 8 && bytes.Equal(header[:8], []byte{0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1}) && ext == ".msi" {
+		return "MSI", "package"
+	}
+
+	// 2. Extension-based detection.
+	if strings.HasSuffix(lowerName, ".tar.gz") || ext == ".tgz" {
+		return "TAR.GZ", "archive"
+	}
+	switch ext {
+	case ".zip":
+		return "ZIP", "archive"
+	case ".jar":
+		return "JAR", "archive"
+	case ".apk":
+		return "APK", "archive"
+	case ".ipa":
+		return "IPA", "archive"
+	case ".tar":
+		return "TAR", "archive"
+	case ".gz":
+		return "GZIP", "archive"
+	case ".7z":
+		return "7Z", "archive"
+	case ".rar":
+		return "RAR", "archive"
+	case ".msi":
+		return "MSI", "package"
+	case ".deb":
+		return "DEB", "package"
+	case ".rpm":
+		return "RPM", "package"
+	case ".dmg":
+		return "DMG", "package"
+	case ".sh", ".bash":
+		return "SHELL_SCRIPT", "script"
+	case ".ps1":
+		return "POWERSHELL", "script"
+	case ".py":
+		return "PYTHON", "script"
+	case ".js", ".mjs", ".cjs":
+		return "JAVASCRIPT", "script"
+	case ".ts", ".tsx":
+		return "TYPESCRIPT", "script"
+	case ".bat", ".cmd":
+		return "BATCH", "script"
+	case ".c", ".h":
+		return "C_SOURCE", "script"
+	case ".cpp", ".cc", ".cxx", ".hpp":
+		return "CPP_SOURCE", "script"
+	case ".go":
+		return "GO_SOURCE", "script"
+	case ".java":
+		return "JAVA_SOURCE", "script"
+	case ".md", ".markdown":
+		return "MARKDOWN", "text"
+	case ".json":
+		return "JSON", "text"
+	case ".yaml", ".yml":
+		return "YAML", "text"
+	case ".xml":
+		return "XML", "text"
+	case ".ini":
+		return "INI", "text"
+	case ".cfg", ".conf":
+		return "CONFIG", "text"
+	case ".txt", ".log", ".csv":
+		return "TEXT", "text"
+	}
+
+	// 3. Shebang detection for extensionless scripts.
+	if bytes.HasPrefix(header, []byte("#!")) {
+		firstLine := string(header)
+		if idx := strings.IndexByte(firstLine, '\n'); idx >= 0 {
+			firstLine = firstLine[:idx]
+		}
+		lowerShebang := strings.ToLower(firstLine)
+		switch {
+		case strings.Contains(lowerShebang, "python"):
+			return "PYTHON", "script"
+		case strings.Contains(lowerShebang, "node"):
+			return "JAVASCRIPT", "script"
+		case strings.Contains(lowerShebang, "pwsh") || strings.Contains(lowerShebang, "powershell"):
+			return "POWERSHELL", "script"
+		case strings.Contains(lowerShebang, "bash") || strings.Contains(lowerShebang, "sh") || strings.Contains(lowerShebang, "zsh"):
+			return "SHELL_SCRIPT", "script"
+		}
+	}
+
+	// 4. file(1) output fallback.
+	if fileDesc != "" {
+		lowerDesc := strings.ToLower(fileDesc)
+		switch {
+		case strings.Contains(lowerDesc, "elf"):
+			return "ELF", "binary"
+		case strings.Contains(lowerDesc, "pe32"):
+			return "PE", "binary"
+		case strings.Contains(lowerDesc, "mach-o"):
+			return "Mach-O", "binary"
+		case strings.Contains(lowerDesc, "zip archive"):
+			return "ZIP", "archive"
+		case strings.Contains(lowerDesc, "tar archive"):
+			return "TAR", "archive"
+		case strings.Contains(lowerDesc, "gzip compressed"):
+			return "GZIP", "archive"
+		case strings.Contains(lowerDesc, "7-zip"):
+			return "7Z", "archive"
+		case strings.Contains(lowerDesc, "rar archive"):
+			return "RAR", "archive"
+		case strings.Contains(lowerDesc, "shell script") || strings.Contains(lowerDesc, "bourne-again") || strings.Contains(lowerDesc, "posix shell"):
+			return "SHELL_SCRIPT", "script"
+		case strings.Contains(lowerDesc, "python script"):
+			return "PYTHON", "script"
+		case strings.Contains(lowerDesc, "json"):
+			return "JSON", "text"
+		case strings.Contains(lowerDesc, "text") || strings.Contains(lowerDesc, "ascii"):
+			return "TEXT", "text"
+		}
+	}
+
+	// 5. Plain text heuristic (valid UTF-8 without NUL bytes).
+	if len(header) > 0 && !bytes.ContainsRune(header, 0) && utf8.Valid(header) {
+		return "TEXT", "text"
+	}
+
+	return "unknown", "unknown"
+}
+
+func readMagicHeader(path string, n int) []byte {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	buf := make([]byte, n)
+	readN, _ := io.ReadFull(f, buf)
+	return buf[:readN]
+}
+
+func isMachOMagic(h []byte) bool {
+	if len(h) < 4 {
+		return false
+	}
+	magics := [][]byte{
+		{0xfe, 0xed, 0xfa, 0xce},
+		{0xce, 0xfa, 0xed, 0xfe},
+		{0xfe, 0xed, 0xfa, 0xcf},
+		{0xcf, 0xfa, 0xed, 0xfe},
+	}
+	for _, m := range magics {
+		if bytes.Equal(h[:4], m) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveUnpackDir computes the safe unpack directory for an archive sample:
+// <taskDir>/workspace/unpacked/<baseName>/ when in <taskDir>/samples/<file>,
+// otherwise <sampleDir>/unpacked/<baseName>/.
+func resolveUnpackDir(absPath, originalName string) string {
+	parentDir := filepath.Dir(absPath)
+	baseName := sanitizeUnpackBaseName(originalName)
+	if strings.EqualFold(filepath.Base(parentDir), "samples") {
+		taskDir := filepath.Dir(parentDir)
+		return filepath.Join(taskDir, "workspace", "unpacked", baseName)
+	}
+	return filepath.Join(parentDir, "unpacked", baseName)
+}
+
+func sanitizeUnpackBaseName(name string) string {
+	base := filepath.Base(strings.TrimSpace(name))
+	lower := strings.ToLower(base)
+	for _, suf := range []string{".tar.gz", ".tgz", ".zip", ".jar", ".apk", ".ipa", ".tar", ".gz", ".7z", ".rar"} {
+		if strings.HasSuffix(lower, suf) {
+			base = base[:len(base)-len(suf)]
+			break
+		}
+	}
+	var b strings.Builder
+	for _, r := range base {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	clean := strings.Trim(b.String(), "._ ")
+	if clean == "" {
+		return "archive"
+	}
+	return clean
+}
+
+// safeJoinArchivePath enforces Zip Slip protection: rejects absolute paths, drive letters,
+// NUL bytes, and any ".." traversal escaping destDir.
+func safeJoinArchivePath(destDir, entryName string) (string, string, error) {
+	if entryName == "" || strings.ContainsRune(entryName, 0) {
+		return "", "", fmt.Errorf("invalid archive entry name")
+	}
+	norm := strings.ReplaceAll(entryName, "\\", "/")
+	if strings.HasPrefix(norm, "/") {
+		return "", "", fmt.Errorf("zip slip rejected (absolute path): %s", entryName)
+	}
+	if len(norm) >= 2 && norm[1] == ':' {
+		return "", "", fmt.Errorf("zip slip rejected (drive letter): %s", entryName)
+	}
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return "", "", fmt.Errorf("zip slip rejected (path traversal): %s", entryName)
+		}
+	}
+	cleanRel := filepath.Clean(filepath.FromSlash(norm))
+	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) || filepath.IsAbs(cleanRel) {
+		return "", "", fmt.Errorf("zip slip rejected (escaped dest): %s", entryName)
+	}
+	absDest, err := filepath.Abs(destDir)
+	if err != nil {
+		return "", "", err
+	}
+	target := filepath.Join(absDest, cleanRel)
+	rel, err := filepath.Rel(absDest, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", "", fmt.Errorf("zip slip rejected (outside destDir): %s", entryName)
+	}
+	return target, filepath.ToSlash(rel), nil
+}
+
+func isDetectedBinaryPath(relPath string) bool {
+	lower := strings.ToLower(relPath)
+	ext := filepath.Ext(lower)
+	switch ext {
+	case ".exe", ".dll", ".so", ".elf", ".dex", ".sh", ".py", ".js":
+		return true
+	}
+	if strings.Contains(lower, ".so.") {
+		return true
+	}
+	return false
+}
+
+// unpackArchiveSafely extracts supported archive formats into destDir while enforcing
+// Zip Slip and Zip Bomb (max 512MB, max 4000 files) protections.
+func unpackArchiveSafely(ctx context.Context, absPath, format, destDir string) (unpackResult, error) {
+	res := unpackResult{UnpackedDir: destDir}
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return res, fmt.Errorf("create unpack dir: %w", err)
+	}
+
+	var err error
+	switch format {
+	case "ZIP", "APK", "JAR", "IPA":
+		err = extractZipSafely(absPath, destDir, &res)
+	case "TAR":
+		err = extractTarFileSafely(absPath, destDir, false, &res)
+	case "TAR.GZ":
+		err = extractTarFileSafely(absPath, destDir, true, &res)
+	case "GZIP":
+		err = extractGzipSafely(absPath, destDir, &res)
+	case "7Z", "RAR":
+		err = extractViaCLIArchiveTool(ctx, absPath, format, destDir, &res)
+	default:
+		return res, fmt.Errorf("unsupported archive format %s", format)
+	}
+
+	// Build deterministic preview (first 80 files) and detected_binaries list.
+	sort.Slice(res.AllFiles, func(i, j int) bool {
+		return res.AllFiles[i].RelPath < res.AllFiles[j].RelPath
+	})
+	for _, f := range res.AllFiles {
+		if len(res.Preview) < maxExtractedPreview {
+			res.Preview = append(res.Preview, f)
+		}
+		if f.IsBinary {
+			res.DetectedBinaries = append(res.DetectedBinaries, f.RelPath)
+		}
+	}
+	return res, err
+}
+
+func extractZipSafely(absPath, destDir string, res *unpackResult) error {
+	zr, err := zip.OpenReader(absPath)
+	if err != nil {
+		return fmt.Errorf("open zip: %w", err)
+	}
+	defer zr.Close()
+
+	for _, f := range zr.File {
+		// Skip symlinks to prevent symlink escape attacks.
+		if f.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if strings.HasSuffix(f.Name, "/") || f.FileInfo().IsDir() {
+			if _, _, pathErr := safeJoinArchivePath(destDir, strings.TrimSuffix(f.Name, "/")); pathErr != nil {
+				return pathErr
+			}
+			continue
+		}
+		targetPath, relSlash, pathErr := safeJoinArchivePath(destDir, f.Name)
+		if pathErr != nil {
+			return pathErr
+		}
+		if res.TotalFiles+1 > maxArchiveFiles {
+			return fmt.Errorf("zip bomb rejected: exceeds max file count (%d)", maxArchiveFiles)
+		}
+		rc, openErr := f.Open()
+		if openErr != nil {
+			return fmt.Errorf("open zip entry %s: %w", f.Name, openErr)
+		}
+		written, writeErr := writeLimitedArchiveFile(targetPath, rc, maxArchiveTotalBytes-res.TotalBytes)
+		_ = rc.Close()
+		if writeErr != nil {
+			return writeErr
+		}
+		res.TotalFiles++
+		res.TotalBytes += written
+		res.AllFiles = append(res.AllFiles, unpackedFileInfo{
+			RelPath:   relSlash,
+			SizeBytes: written,
+			IsBinary:  isDetectedBinaryPath(relSlash),
+		})
+	}
+	return nil
+}
+
+func extractTarFileSafely(absPath, destDir string, gzipped bool, res *unpackResult) error {
+	f, err := os.Open(absPath)
+	if err != nil {
+		return fmt.Errorf("open tar: %w", err)
+	}
+	defer f.Close()
+
+	var reader io.Reader = f
+	if gzipped {
+		gz, gzErr := gzip.NewReader(f)
+		if gzErr != nil {
+			return fmt.Errorf("open gzip stream: %w", gzErr)
+		}
+		defer gz.Close()
+		reader = gz
+	}
+
+	tr := tar.NewReader(reader)
+	for {
+		hdr, nextErr := tr.Next()
+		if nextErr == io.EOF {
+			break
+		}
+		if nextErr != nil {
+			return fmt.Errorf("read tar entry: %w", nextErr)
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			trimmed := strings.TrimSuffix(hdr.Name, "/")
+			if trimmed == "" || trimmed == "." {
+				continue
+			}
+			if _, _, pathErr := safeJoinArchivePath(destDir, trimmed); pathErr != nil {
+				return pathErr
+			}
+			continue
+		case tar.TypeSymlink, tar.TypeLink:
+			// Never create symlinks/hardlinks from untrusted archives.
+			continue
+		case tar.TypeReg, tar.TypeRegA:
+			targetPath, relSlash, pathErr := safeJoinArchivePath(destDir, hdr.Name)
+			if pathErr != nil {
+				return pathErr
+			}
+			if res.TotalFiles+1 > maxArchiveFiles {
+				return fmt.Errorf("zip bomb rejected: exceeds max file count (%d)", maxArchiveFiles)
+			}
+			written, writeErr := writeLimitedArchiveFile(targetPath, tr, maxArchiveTotalBytes-res.TotalBytes)
+			if writeErr != nil {
+				return writeErr
+			}
+			res.TotalFiles++
+			res.TotalBytes += written
+			res.AllFiles = append(res.AllFiles, unpackedFileInfo{
+				RelPath:   relSlash,
+				SizeBytes: written,
+				IsBinary:  isDetectedBinaryPath(relSlash),
+			})
+		}
+	}
+	return nil
+}
+
+func extractGzipSafely(absPath, destDir string, res *unpackResult) error {
+	f, err := os.Open(absPath)
+	if err != nil {
+		return fmt.Errorf("open gzip: %w", err)
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return fmt.Errorf("read gzip header: %w", err)
+	}
+	defer gz.Close()
+
+	outName := strings.TrimSuffix(filepath.Base(absPath), filepath.Ext(absPath))
+	if outName == "" {
+		outName = "payload.bin"
+	}
+	targetPath, relSlash, pathErr := safeJoinArchivePath(destDir, outName)
+	if pathErr != nil {
+		return pathErr
+	}
+	written, writeErr := writeLimitedArchiveFile(targetPath, gz, maxArchiveTotalBytes)
+	if writeErr != nil {
+		return writeErr
+	}
+	res.TotalFiles = 1
+	res.TotalBytes = written
+	res.AllFiles = append(res.AllFiles, unpackedFileInfo{
+		RelPath:   relSlash,
+		SizeBytes: written,
+		IsBinary:  isDetectedBinaryPath(relSlash),
+	})
+	return nil
+}
+
+func extractViaCLIArchiveTool(ctx context.Context, absPath, format, destDir string, res *unpackResult) error {
+	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	var cmd *exec.Cmd
+	if _, err := exec.LookPath("7z"); err == nil {
+		cmd = exec.CommandContext(cctx, "7z", "x", "-y", "-o"+destDir, absPath)
+	} else if format == "RAR" {
+		if _, err := exec.LookPath("unrar"); err == nil {
+			cmd = exec.CommandContext(cctx, "unrar", "x", "-y", absPath, destDir+string(filepath.Separator))
+		}
+	}
+	if cmd == nil {
+		return fmt.Errorf("no CLI extractor (7z/unrar) available for %s", format)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("extract %s failed: %w (%s)", format, err, truncateText(string(out), 200))
+	}
+
+	absDest, err := filepath.Abs(destDir)
+	if err != nil {
+		return err
+	}
+	return filepath.Walk(absDest, func(p string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil || info == nil || info.IsDir() {
+			return nil
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			_ = os.Remove(p)
+			return nil
+		}
+		rel, relErr := filepath.Rel(absDest, p)
+		if relErr != nil || strings.HasPrefix(rel, "..") {
+			return nil
+		}
+		res.TotalFiles++
+		res.TotalBytes += info.Size()
+		if res.TotalFiles > maxArchiveFiles || res.TotalBytes > maxArchiveTotalBytes {
+			return fmt.Errorf("zip bomb rejected: archive exceeded safety limits")
+		}
+		relSlash := filepath.ToSlash(rel)
+		res.AllFiles = append(res.AllFiles, unpackedFileInfo{
+			RelPath:   relSlash,
+			SizeBytes: info.Size(),
+			IsBinary:  isDetectedBinaryPath(relSlash),
+		})
+		return nil
+	})
+}
+
+func writeLimitedArchiveFile(targetPath string, r io.Reader, remaining int64) (int64, error) {
+	if remaining < 0 {
+		return 0, fmt.Errorf("zip bomb rejected: exceeds max uncompressed bytes (%d)", maxArchiveTotalBytes)
+	}
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+		return 0, err
+	}
+	out, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return 0, err
+	}
+	written, copyErr := io.Copy(out, io.LimitReader(r, remaining+1))
+	closeErr := out.Close()
+	if copyErr != nil {
+		_ = os.Remove(targetPath)
+		return 0, copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(targetPath)
+		return 0, closeErr
+	}
+	if written > remaining {
+		_ = os.Remove(targetPath)
+		return 0, fmt.Errorf("zip bomb rejected: exceeds max uncompressed bytes (%d)", maxArchiveTotalBytes)
+	}
+	return written, nil
+}
+
+func buildArchiveFileSymbols(sampleID, rootID int64, res *unpackResult) []db.Symbol {
+	// Prioritize detected binaries first, then remaining files, up to maxArchiveSymbols.
+	ordered := make([]unpackedFileInfo, 0, len(res.AllFiles))
+	for _, f := range res.AllFiles {
+		if f.IsBinary {
+			ordered = append(ordered, f)
+		}
+	}
+	for _, f := range res.AllFiles {
+		if !f.IsBinary {
+			ordered = append(ordered, f)
+		}
+	}
+	if len(ordered) > maxArchiveSymbols {
+		ordered = ordered[:maxArchiveSymbols]
+	}
+
+	syms := make([]db.Symbol, 0, len(ordered))
+	for _, f := range ordered {
+		fullPath := filepath.Join(res.UnpackedDir, filepath.FromSlash(f.RelPath))
+		meta, _ := json.Marshal(map[string]any{
+			"type":      "file",
+			"rel_path":  f.RelPath,
+			"full_path": fullPath,
+			"is_binary": f.IsBinary,
+		})
+		syms = append(syms, db.Symbol{
+			SampleID:  sampleID,
+			ParentID:  &rootID,
+			Kind:      "module",
+			Name:      f.RelPath,
+			SizeBytes: f.SizeBytes,
+			DedupKey:  "file:" + f.RelPath,
+			Metadata:  meta,
+		})
+	}
+	return syms
+}
+
+var (
+	reBashFunc1 = regexp.MustCompile(`^\s*(?:function\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*\(\s*\)\s*\{?`)
+	reBashFunc2 = regexp.MustCompile(`^\s*function\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\{`)
+	rePyFunc    = regexp.MustCompile(`^\s*(?:async\s+)?def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(`)
+	rePyClass   = regexp.MustCompile(`^\s*class\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*[:(]`)
+	reJSFunc1   = regexp.MustCompile(`^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(`)
+	reJSFunc2   = regexp.MustCompile(`^\s*(?:export\s+)?(?:const|let|var)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[a-zA-Z_$][a-zA-Z0-9_$]*)\s*=>`)
+	rePSFunc    = regexp.MustCompile(`(?i)^\s*function\s+([a-zA-Z_][a-zA-Z0-9_-]*)`)
+	reGoFunc    = regexp.MustCompile(`^\s*func\s+(?:\([^)]+\)\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*\(`)
+	reScriptURL = regexp.MustCompile(`https?://[^\s"'<>` + "`" + `\)\]]+`)
+	reQuotedStr = regexp.MustCompile(`["']([^"'\\]{6,160})["']`)
+)
+
+// extractScriptMetadata extracts shebang, function definitions, URLs, and interesting strings
+// from scripts and text documents without invoking binary tools like readelf/objdump.
+func extractScriptMetadata(absPath, format string) (shebang string, urls []string, funcs []parsedFunction, strs []parsedString) {
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return "", nil, nil, nil
+	}
+	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+	if len(lines) > 0 && strings.HasPrefix(lines[0], "#!") {
+		shebang = strings.TrimSpace(lines[0])
+	}
+
+	seenFunc := map[string]bool{}
+	seenURL := map[string]bool{}
+	seenStr := map[string]bool{}
+
+	addFunc := func(name string, lineNum int) {
+		if name == "" || seenFunc[name] || len(funcs) >= maxIngestFunctions {
+			return
+		}
+		// Avoid common shell/script control keywords.
+		switch name {
+		case "if", "for", "while", "until", "case", "switch", "return", "elif":
+			return
+		}
+		seenFunc[name] = true
+		funcs = append(funcs, parsedFunction{
+			Name:    name,
+			VAStart: fmt.Sprintf("line:%d", lineNum),
+		})
+	}
+
+	addStr := func(val string, lineNum int) {
+		val = strings.TrimSpace(val)
+		if len(val) < 5 || seenStr[val] || len(strs) >= maxIngestStrings {
+			return
+		}
+		seenStr[val] = true
+		strs = append(strs, parsedString{
+			Value:   val,
+			Offset:  uint64(lineNum),
+			VAStart: fmt.Sprintf("line:%d", lineNum),
+		})
+	}
+
+	for idx, line := range lines {
+		lineNum := idx + 1
+
+		// Extract function definitions based on format.
+		switch format {
+		case "SHELL_SCRIPT":
+			if m := reBashFunc1.FindStringSubmatch(line); len(m) == 2 {
+				addFunc(m[1], lineNum)
+			} else if m := reBashFunc2.FindStringSubmatch(line); len(m) == 2 {
+				addFunc(m[1], lineNum)
+			}
+		case "PYTHON":
+			if m := rePyFunc.FindStringSubmatch(line); len(m) == 2 {
+				addFunc(m[1], lineNum)
+			} else if m := rePyClass.FindStringSubmatch(line); len(m) == 2 {
+				addFunc(m[1], lineNum)
+			}
+		case "JAVASCRIPT", "TYPESCRIPT":
+			if m := reJSFunc1.FindStringSubmatch(line); len(m) == 2 {
+				addFunc(m[1], lineNum)
+			} else if m := reJSFunc2.FindStringSubmatch(line); len(m) == 2 {
+				addFunc(m[1], lineNum)
+			}
+		case "POWERSHELL":
+			if m := rePSFunc.FindStringSubmatch(line); len(m) == 2 {
+				addFunc(m[1], lineNum)
+			}
+		case "GO_SOURCE":
+			if m := reGoFunc.FindStringSubmatch(line); len(m) == 2 {
+				addFunc(m[1], lineNum)
+			}
+		}
+
+		// Extract URLs from any script/text file.
+		for _, u := range reScriptURL.FindAllString(line, -1) {
+			u = strings.TrimRight(u, ".,;:")
+			if !seenURL[u] {
+				seenURL[u] = true
+				urls = append(urls, u)
+			}
+			addStr(u, lineNum)
+		}
+
+		// Extract interesting quoted strings.
+		for _, m := range reQuotedStr.FindAllStringSubmatch(line, -1) {
+			if len(m) == 2 && isInterestingScriptString(m[1]) {
+				addStr(m[1], lineNum)
+			}
+		}
+	}
+
+	return shebang, urls, funcs, strs
+}
+
+func isInterestingScriptString(s string) bool {
+	if len(s) < 6 {
+		return false
+	}
+	lower := strings.ToLower(s)
+	for _, kw := range []string{"http://", "https://", "/etc/", "/bin/", "/tmp/", "/usr/", "api", "token", "key", "secret", "pass", "flag", "cmd", "exec", "eval", "base64", "curl", "wget"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func computeFileSHA256(path string) (string, error) {
@@ -314,6 +1193,9 @@ func applyFileOutput(sample *db.Sample, out string) {
 }
 
 func applyReadelfHeader(sample *db.Sample, out string) {
+	if !strings.Contains(out, "ELF Header:") {
+		return
+	}
 	sample.Format = "ELF"
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)

@@ -12,11 +12,13 @@ import {
   Send,
   ShieldAlert,
   Sparkles,
+  Square,
   Trash2,
   X,
   XCircle,
 } from "lucide-react";
 import {
+  cancelClaudeCodeChat,
   clearClaudeCodeMessages,
   decideInterceptPending,
   getClaudeCodeStatus,
@@ -25,7 +27,7 @@ import {
   listGlobalInterceptPending,
   listInterceptPending,
   listTasks,
-  sendClaudeCodeChat,
+  sendClaudeCodeChatAsync,
   testClaudeCodeConnection,
 } from "@/lib/api";
 import { getCached, isPageVisible, setCached } from "@/lib/cache";
@@ -63,6 +65,7 @@ export function CommanderStudio() {
   );
   const [loading, setLoading] = useState(() => !getCached<CommanderMessage[]>("cc_msgs_0", 15_000));
   const [sending, setSending] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [serverBusy, setServerBusy] = useState(false);
   const [liveTrace, setLiveTrace] = useState<LiveChatSnapshot | null>(null);
   const [pendingApprovals, setPendingApprovals] = useState<InterceptPending[]>([]);
@@ -167,14 +170,21 @@ export function CommanderStudio() {
           }
           if (ev.worker === "claudecode") {
             setLiveTrace((prev) => applyStreamProgress(prev, ev));
-            if (ev.kind === "done" || ev.kind === "error") {
+            if (ev.kind === "done" || ev.kind === "error" || ev.kind === "cancelled") {
               setServerBusy(false);
+              setCancelling(false);
               void getClaudeCodeThread(selectedTaskId)
                 .then((t) => {
                   setMessages(t.messages);
                   setCached(`cc_msgs_${selectedTaskId}`, t.messages);
                 })
                 .catch(() => {});
+              void loadHeaderAndTasks();
+              if (selectedTaskId > 0) {
+                void getTaskGraph(selectedTaskId)
+                  .then((freshGraph) => setBoundGraph(freshGraph))
+                  .catch(() => {});
+              }
             } else {
               setServerBusy(true);
             }
@@ -220,8 +230,16 @@ export function CommanderStudio() {
               setCached(`cc_msgs_${selectedTaskId}`, thread.messages);
             }
             setServerBusy(thread.busy);
-            if (!thread.busy) {
+            if (thread.live?.busy) {
+              setLiveTrace((prev) => {
+                if (!prev || (thread.live!.updated_at || 0) >= (prev.updated_at || 0)) {
+                  return thread.live!;
+                }
+                return prev;
+              });
+            } else if (!thread.busy) {
               setLiveTrace(null);
+              setCancelling(false);
             }
           })
           .catch(() => {});
@@ -249,9 +267,20 @@ export function CommanderStudio() {
     }
   };
 
+  const handleCancel = async () => {
+    if (cancelling) return;
+    setCancelling(true);
+    try {
+      await cancelClaudeCodeChat(selectedTaskId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to cancel Claude Code");
+      setCancelling(false);
+    }
+  };
+
   const handleSend = async (rawText: string) => {
     const trimmed = rawText.trim();
-    if (!trimmed || sending) return;
+    if (!trimmed || sending || serverBusy) return;
     setSending(true);
     setError(null);
 
@@ -279,34 +308,48 @@ export function CommanderStudio() {
     });
 
     try {
-      const res = await sendClaudeCodeChat(trimmed, selectedTaskId);
+      const res = await sendClaudeCodeChatAsync(trimmed, selectedTaskId);
       if (res.messages && res.messages.length > 0) {
         setMessages(res.messages);
         setCached(`cc_msgs_${selectedTaskId}`, res.messages);
-      } else {
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: Date.now() + 1,
-            task_id: selectedTaskId > 0 ? selectedTaskId : null,
-            role: "assistant",
-            agent_kind: "claudecode",
-            content: res.reply,
-            created_at: new Date().toISOString(),
-          },
-        ]);
       }
-      await loadHeaderAndTasks();
-      if (selectedTaskId > 0) {
-        const freshGraph = await getTaskGraph(selectedTaskId).catch(() => null);
-        if (freshGraph) setBoundGraph(freshGraph);
+      if (res.accepted || res.busy) {
+        setServerBusy(true);
+      } else {
+        if (res.reply && (!res.messages || res.messages.length === 0)) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: Date.now() + 1,
+              task_id: selectedTaskId > 0 ? selectedTaskId : null,
+              role: "assistant",
+              agent_kind: "claudecode",
+              content: res.reply!,
+              created_at: new Date().toISOString(),
+            },
+          ]);
+        }
+        setServerBusy(false);
+        setLiveTrace(null);
+        await loadHeaderAndTasks();
+        if (selectedTaskId > 0) {
+          const freshGraph = await getTaskGraph(selectedTaskId).catch(() => null);
+          if (freshGraph) setBoundGraph(freshGraph);
+        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to chat with Claude Code");
-      setInput(trimmed);
+      // Check if server is actually running before clearing liveTrace
+      const thread = await getClaudeCodeThread(selectedTaskId).catch(() => null);
+      if (thread?.busy) {
+        setServerBusy(true);
+        if (thread.live?.busy) setLiveTrace(thread.live);
+      } else {
+        setLiveTrace(null);
+        setInput(trimmed);
+      }
     } finally {
       setSending(false);
-      setLiveTrace(null);
     }
   };
 
@@ -615,7 +658,13 @@ export function CommanderStudio() {
                     </div>
                   );
                 })}
-                {liveTrace?.busy && <LiveAgentTraceCard live={liveTrace} />}
+                {liveTrace?.busy && (
+                  <LiveAgentTraceCard
+                    live={liveTrace}
+                    onCancel={() => void handleCancel()}
+                    cancelling={cancelling}
+                  />
+                )}
               </>
             )}
 
@@ -699,12 +748,23 @@ export function CommanderStudio() {
                 placeholder={`${t("cc.placeholder")} (Shift+Enter 换行)`}
                 className="min-w-0 flex-1 resize-y max-h-40 rounded-lg border border-input bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
               />
+              {(sending || serverBusy) && (
+                <button
+                  type="button"
+                  disabled={cancelling}
+                  onClick={() => void handleCancel()}
+                  className="inline-flex items-center gap-1.5 self-end rounded-lg border border-rose-500/45 bg-rose-500/15 px-3.5 py-2.5 font-mono text-xs font-semibold text-rose-700 hover:bg-rose-500/25 dark:text-rose-300 disabled:opacity-50 cursor-pointer"
+                >
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                  {cancelling ? t("cc.stopping") : t("cc.stop")}
+                </button>
+              )}
               <button
                 type="submit"
-                disabled={sending || !input.trim()}
+                disabled={sending || serverBusy || !input.trim()}
                 className="inline-flex items-center gap-1.5 self-end rounded-lg bg-primary px-4 py-2.5 font-mono text-xs font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50 cursor-pointer"
               >
-                {sending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                {sending || serverBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
                 {t("cc.send")}
               </button>
             </div>

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"rebench/db"
 	"rebench/guard"
@@ -16,8 +17,12 @@ const (
 	defaultSettleTimeout   = 30 * time.Second
 	maxEmptyTurnNudges     = 2
 	maxSettlementTurns     = 2
+	stallNudgeThreshold    = 4
+	stallSettleThreshold   = 8
+	approvalWaitThreshold  = 2 * time.Second
 	emptyTurnNudgePrompt   = "你刚才没有输出有效文本，也没有调用任何工具。请立即调用合适的工具继续推进当前分析，或给出明确的最终总结。"
-	defaultSettleWrapUpMsg = "你即将因轮次或时间预算耗尽进入结算阶段。探索与执行类工具（Bash/PTY/compile_and_run/disassemble_slice）已禁用。请立即：(1) 调用 upsert_symbols / record_fact / report_conclusion 将已掌握的符号、函数分析或阶段性事实写回数据库；(2) 用简明纯文本总结本次已完成的工作与遗留线索。"
+	stallNudgePrompt       = "【系统提示】你已连续多次工具调用失败。请立即停止重复相同的失败方式：检查路径、参数或样本类型并切换分析策略；若当前方向不可行，请直接整理已有发现并结束任务。"
+	defaultSettleWrapUpMsg = "你即将因轮次、Token 预算、停滞或时间预算耗尽进入结算阶段。探索与执行类工具（Bash/PTY/compile_and_run/disassemble_slice）已禁用。请立即：(1) 调用 upsert_symbols / record_fact / report_conclusion 将已掌握的符号、函数分析或阶段性事实写回数据库；(2) 用简明纯文本总结本次已完成的工作与遗留线索。"
 )
 
 // RunOptions configures one multi-turn streaming agent execution loop.
@@ -33,6 +38,7 @@ type RunOptions struct {
 	MaxTurns       int
 	UnlimitedTurns bool
 	MaxTokens      int
+	MaxTotalTokens int
 	RunTimeout     time.Duration
 	Provider       LLMProvider
 	Tools          []RegisteredTool
@@ -47,7 +53,7 @@ type RunOptions struct {
 // RunResult summarizes the outcome of RunLoop.
 type RunResult struct {
 	FinalText       string
-	Reason          string // completed | max_turns | timeout | cancelled | error
+	Reason          string // completed | max_turns | timeout | token_budget | stalled | cancelled | error
 	Turns           int
 	InputTokens     int
 	OutputTokens    int
@@ -78,28 +84,48 @@ func RunLoop(ctx context.Context, opts RunOptions) (RunResult, error) {
 	messages = append(messages, opts.History...)
 	messages = append(messages, Message{Role: "user", Content: opts.UserPrompt})
 
-	mainCtx := ctx
-	var mainCancel context.CancelFunc
-	if opts.RunTimeout > 0 {
-		mainCtx, mainCancel = context.WithTimeout(ctx, opts.RunTimeout)
-		defer mainCancel()
+	runStart := time.Now()
+	var approvalWait time.Duration
+	remainingBudget := func() (time.Duration, bool) {
+		if opts.RunTimeout <= 0 {
+			return 0, false
+		}
+		elapsed := time.Since(runStart) - approvalWait
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		return opts.RunTimeout - elapsed, true
 	}
 
 	var res RunResult
 	nudgeCount := 0
+	consecutiveErrs := 0
+	stallNudgeSent := false
 	enterSettlement := false
 	settleReason := ""
 
 	for {
 		if ctx.Err() != nil {
 			res.Reason = "cancelled"
+			safeStream(opts.OnStream, StreamProgress{
+				TaskID:        opts.TaskID,
+				Worker:        opts.Worker,
+				Kind:          "cancelled",
+				Turn:          res.Turns,
+				StatusMessage: "任务已取消",
+			})
 			emitTerminalResult(opts, res, true, "任务已取消: "+ctx.Err().Error())
 			return res, ctx.Err()
 		}
 
-		if opts.RunTimeout > 0 && mainCtx.Err() != nil && ctx.Err() == nil {
+		if rem, hasBudget := remainingBudget(); hasBudget && rem <= 0 {
 			enterSettlement = true
 			settleReason = "timeout"
+			break
+		}
+		if opts.MaxTotalTokens > 0 && res.InputTokens+res.OutputTokens >= opts.MaxTotalTokens {
+			enterSettlement = true
+			settleReason = "token_budget"
 			break
 		}
 		if !opts.UnlimitedTurns && opts.MaxTurns > 0 && res.Turns >= opts.MaxTurns {
@@ -117,16 +143,32 @@ func RunLoop(ctx context.Context, opts RunOptions) (RunResult, error) {
 		})
 
 		compacted := compactMessagesForLongRun(messages)
-		resp, err := streamOneTurn(mainCtx, opts, compacted, allDefs, res.Turns)
+		turnCtx := ctx
+		var turnCancel context.CancelFunc
+		if rem, hasBudget := remainingBudget(); hasBudget && rem > 0 {
+			turnCtx, turnCancel = context.WithTimeout(ctx, rem)
+		}
+		resp, err := streamOneTurn(turnCtx, opts, compacted, allDefs, res.Turns)
+		turnTimedOut := turnCtx != ctx && errors.Is(turnCtx.Err(), context.DeadlineExceeded)
+		if turnCancel != nil {
+			turnCancel()
+		}
 		if err != nil {
-			if opts.RunTimeout > 0 && errors.Is(mainCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			if turnTimedOut && ctx.Err() == nil {
 				enterSettlement = true
 				settleReason = "timeout"
 				break
 			}
 			if ctx.Err() != nil {
 				res.Reason = "cancelled"
-				safeStream(opts.OnStream, StreamProgress{TaskID: opts.TaskID, Worker: opts.Worker, Kind: "error", Summary: ctx.Err().Error()})
+				safeStream(opts.OnStream, StreamProgress{
+					TaskID:        opts.TaskID,
+					Worker:        opts.Worker,
+					Kind:          "cancelled",
+					Turn:          res.Turns,
+					Summary:       ctx.Err().Error(),
+					StatusMessage: "任务已取消",
+				})
 				emitTerminalResult(opts, res, true, "任务已取消: "+ctx.Err().Error())
 				return res, ctx.Err()
 			}
@@ -167,14 +209,33 @@ func RunLoop(ctx context.Context, opts RunOptions) (RunResult, error) {
 
 		nudgeCount = 0
 		for _, tc := range resp.ToolCalls {
-			toolOut, isErr := invokeToolWithSafety(mainCtx, opts, toolMap, tc, false)
+			toolOut, isErr, waited := invokeToolWithSafetyMeasured(ctx, opts, toolMap, tc, false)
+			approvalWait += waited
 			messages = append(messages, Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
 				Name:       tc.Name,
 				Content:    toolOut,
 			})
-			_ = isErr
+			if isErr {
+				consecutiveErrs++
+			} else {
+				consecutiveErrs = 0
+				stallNudgeSent = false
+			}
+		}
+
+		if consecutiveErrs >= stallSettleThreshold {
+			enterSettlement = true
+			settleReason = "stalled"
+			break
+		}
+		if consecutiveErrs >= stallNudgeThreshold && !stallNudgeSent {
+			stallNudgeSent = true
+			messages = append(messages, Message{
+				Role:    "user",
+				Content: stallNudgePrompt,
+			})
 		}
 	}
 
@@ -318,6 +379,40 @@ func streamOneTurn(ctx context.Context, opts RunOptions, messages []Message, def
 			flushDelta(false)
 		case "tool_call":
 			flush()
+		case "retry":
+			safeStream(opts.OnStream, StreamProgress{
+				TaskID:        opts.TaskID,
+				Worker:        opts.Worker,
+				Kind:          "retry",
+				Turn:          turn,
+				Summary:       ev.StatusMessage,
+				StatusMessage: ev.StatusMessage,
+				RetryAttempt:  ev.RetryAttempt,
+				RetryMax:      ev.RetryMax,
+			})
+		case "status":
+			safeStream(opts.OnStream, StreamProgress{
+				TaskID:        opts.TaskID,
+				Worker:        opts.Worker,
+				Kind:          "status",
+				Turn:          turn,
+				Summary:       ev.StatusMessage,
+				StatusMessage: ev.StatusMessage,
+			})
+		case "tool_progress":
+			msg := ev.StatusMessage
+			if msg == "" {
+				msg = fmt.Sprintf("正在生成工具参数 %s (%d B)...", ev.ToolName, ev.ToolArgsBytes)
+			}
+			safeStream(opts.OnStream, StreamProgress{
+				TaskID:        opts.TaskID,
+				Worker:        opts.Worker,
+				Kind:          "tool_progress",
+				Turn:          turn,
+				Tool:          ev.ToolName,
+				Summary:       msg,
+				StatusMessage: msg,
+			})
 		case "done":
 			flush()
 		}
@@ -350,6 +445,17 @@ func invokeToolWithSafety(
 	tc ToolCall,
 	inSettlement bool,
 ) (string, bool) {
+	out, isErr, _ := invokeToolWithSafetyMeasured(ctx, opts, toolMap, tc, inSettlement)
+	return out, isErr
+}
+
+func invokeToolWithSafetyMeasured(
+	ctx context.Context,
+	opts RunOptions,
+	toolMap map[string]RegisteredTool,
+	tc ToolCall,
+	inSettlement bool,
+) (string, bool, time.Duration) {
 	rawArgs := tc.Arguments
 	if len(rawArgs) == 0 {
 		rawArgs = json.RawMessage("{}")
@@ -404,22 +510,27 @@ func invokeToolWithSafety(
 	if opts.DrainSteer != nil && opts.IntentID != nil && *opts.IntentID > 0 {
 		if steerMsg, ok := opts.DrainSteer(*opts.IntentID); ok {
 			msg := "【运行时纠偏指令 SteerBox】当前工具调用已被暂停未执行，请立即按以下纠偏指令调整后续策略：\n" + steerMsg
-			return emitResult(msg, false)
+			out, isErr := emitResult(msg, false)
+			return out, isErr, 0
 		}
 	}
 
 	// Lookup tool & settlement enforcement.
 	rt, ok := toolMap[tc.Name]
 	if !ok {
-		return emitResult(fmt.Sprintf("unknown tool %q", tc.Name), true)
+		out, isErr := emitResult(fmt.Sprintf("unknown tool %q", tc.Name), true)
+		return out, isErr, 0
 	}
 	if inSettlement && rt.ExploreOnly {
-		return emitResult(fmt.Sprintf("tool %q is disabled during settlement phase; only writeback/query tools are allowed", tc.Name), true)
+		out, isErr := emitResult(fmt.Sprintf("tool %q is disabled during settlement phase; only writeback/query tools are allowed", tc.Name), true)
+		return out, isErr, 0
 	}
 
-	// 2. Guard PreToolUse check.
+	// 2. Guard PreToolUse check (measure human approval wait so RunTimeout doesn't penalize it).
+	var approvalWait time.Duration
 	execCtx := ctx
 	if opts.Guard != nil {
+		preStart := time.Now()
 		pre := opts.Guard.PreToolUse(ctx, guard.HookEvent{
 			TaskID:   opts.TaskID,
 			IntentID: opts.IntentID,
@@ -428,8 +539,12 @@ func invokeToolWithSafety(
 			ToolName: tc.Name,
 			Input:    rawArgs,
 		})
+		if waited := time.Since(preStart); waited > approvalWaitThreshold {
+			approvalWait = waited
+		}
 		if pre.Decision == "block" {
-			return emitResult(pre.Message, true)
+			out, isErr := emitResult(pre.Message, true)
+			return out, isErr, approvalWait
 		}
 		execCtx = withGuardApproved(ctx)
 	}
@@ -462,7 +577,8 @@ func invokeToolWithSafety(
 		})
 	}
 
-	return emitResult(out, isErr)
+	finalOut, finalErr := emitResult(out, isErr)
+	return finalOut, finalErr, approvalWait
 }
 
 func emitTerminalResult(opts RunOptions, res RunResult, isErr bool, text string) {
@@ -527,23 +643,204 @@ func safeStream(fn func(StreamProgress), ev StreamProgress) {
 }
 
 // compactMessagesForLongRun keeps the initial prompt and recent turns intact while
-// trimming older large tool outputs so 200+ turn runs do not overflow context limits.
+// trimming older large tool outputs and assistant prose so long runs stay lean and cheap.
 func compactMessagesForLongRun(messages []Message) []Message {
 	const (
-		compactThreshold = 48
-		keepRecent       = 24
-		maxOldToolBytes  = 900
+		compactMsgThreshold   = 24
+		compactBytesThreshold = 96 * 1024
+		keepRecent            = 14
+		maxOldToolBytes       = 600
+		maxOldAssistantBytes  = 800
 	)
-	if len(messages) <= compactThreshold {
+	if len(messages) <= keepRecent+1 {
 		return messages
 	}
+	needsCompact := len(messages) > compactMsgThreshold
+	if !needsCompact {
+		totalBytes := 0
+		for _, m := range messages {
+			totalBytes += len(m.Content)
+			for _, tc := range m.ToolCalls {
+				totalBytes += len(tc.Arguments)
+			}
+		}
+		needsCompact = totalBytes > compactBytesThreshold
+	}
+	if !needsCompact {
+		return messages
+	}
+
 	cutoff := len(messages) - keepRecent
 	out := make([]Message, len(messages))
 	copy(out, messages)
 	for i := 1; i < cutoff; i++ {
-		if out[i].Role == "tool" && len(out[i].Content) > maxOldToolBytes {
-			out[i].Content = out[i].Content[:maxOldToolBytes] + "\n...[older tool output compacted for multi-turn budget]"
+		switch out[i].Role {
+		case "tool":
+			if len(out[i].Content) > maxOldToolBytes {
+				out[i].Content = truncateUTF8Bytes(out[i].Content, maxOldToolBytes) + "\n...[older tool output compacted for multi-turn budget]"
+			}
+		case "assistant":
+			if len(out[i].Content) > maxOldAssistantBytes {
+				out[i].Content = truncateUTF8Bytes(out[i].Content, maxOldAssistantBytes) + "\n...[older assistant text compacted]"
+			}
 		}
 	}
 	return out
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// buildCompactGraphDigest produces a concise, bounded JSON digest of db.GraphOverview
+// so prompts stay compact instead of embedding megabytes of raw node payloads/edges.
+func buildCompactGraphDigest(ov db.GraphOverview) string {
+	type sampleDigest struct {
+		ID        int64  `json:"id"`
+		Name      string `json:"name"`
+		Format    string `json:"format,omitempty"`
+		Arch      string `json:"arch,omitempty"`
+		Bits      int    `json:"bits,omitempty"`
+		SizeBytes int64  `json:"size_bytes"`
+		EntryVA   string `json:"entry_va,omitempty"`
+		Stripped  bool   `json:"stripped,omitempty"`
+	}
+	type nodeDigest struct {
+		ID       int64  `json:"id"`
+		State    string `json:"state,omitempty"`
+		Priority int    `json:"priority,omitempty"`
+		Owner    string `json:"owner,omitempty"`
+		Summary  string `json:"summary"`
+	}
+	type constraintDigest struct {
+		Kind string `json:"kind"`
+		Text string `json:"text"`
+	}
+
+	summarizeNodes := func(nodes []db.AnalysisNode, limit, maxRunes int, includeOwner bool) []nodeDigest {
+		if len(nodes) == 0 {
+			return nil
+		}
+		if limit > 0 && len(nodes) > limit {
+			nodes = nodes[:limit]
+		}
+		out := make([]nodeDigest, 0, len(nodes))
+		for _, n := range nodes {
+			nd := nodeDigest{
+				ID:       n.ID,
+				State:    n.State,
+				Priority: n.Priority,
+				Summary:  summarizeNodePayload(n.Payload, maxRunes),
+			}
+			if includeOwner {
+				nd.Owner = n.Owner
+			}
+			out = append(out, nd)
+		}
+		return out
+	}
+
+	samples := make([]sampleDigest, 0, len(ov.Samples))
+	for i, s := range ov.Samples {
+		if i >= 20 {
+			break
+		}
+		samples = append(samples, sampleDigest{
+			ID:        s.ID,
+			Name:      s.Name,
+			Format:    s.Format,
+			Arch:      s.Arch,
+			Bits:      s.Bits,
+			SizeBytes: s.SizeBytes,
+			EntryVA:   s.EntryVA,
+			Stripped:  s.Stripped,
+		})
+	}
+
+	constraints := make([]constraintDigest, 0, len(ov.Constraints))
+	for _, c := range ov.Constraints {
+		constraints = append(constraints, constraintDigest{
+			Kind: c.Kind,
+			Text: firstLine(c.Text, 240),
+		})
+	}
+
+	digest := map[string]any{
+		"task": map[string]any{
+			"id":     ov.Task.ID,
+			"title":  ov.Task.Title,
+			"goal":   firstLine(ov.Task.Goal, 400),
+			"status": ov.Task.Status,
+		},
+		"counts": map[string]int{
+			"samples":             len(ov.Samples),
+			"goals":               len(ov.Goals),
+			"open_intents":        len(ov.OpenIntents),
+			"running_intents":     len(ov.RunningIntents),
+			"recent_done_intents": len(ov.RecentDoneIntents),
+			"recent_facts":        len(ov.RecentFacts),
+			"conclusions":         len(ov.Conclusions),
+			"hints":               len(ov.Hints),
+			"edges":               len(ov.Edges),
+			"anchors":             len(ov.Anchors),
+		},
+		"coverage":            ov.Coverage,
+		"samples":             samples,
+		"goals":               summarizeNodes(ov.Goals, 0, 240, false),
+		"open_intents":        summarizeNodes(ov.OpenIntents, 15, 220, false),
+		"running_intents":     summarizeNodes(ov.RunningIntents, 15, 220, true),
+		"recent_done_intents": summarizeNodes(ov.RecentDoneIntents, 12, 200, true),
+		"recent_facts":        summarizeNodes(ov.RecentFacts, 15, 240, false),
+		"conclusions":         summarizeNodes(ov.Conclusions, 15, 300, false),
+		"hints":               summarizeNodes(ov.Hints, 10, 220, false),
+		"constraints":         constraints,
+	}
+
+	b, err := json.Marshal(digest)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+func summarizeNodePayload(raw json.RawMessage, maxRunes int) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) == nil && len(obj) > 0 {
+		strField := func(keys ...string) string {
+			for _, k := range keys {
+				if v, ok := obj[k]; ok {
+					if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+						return strings.TrimSpace(s)
+					}
+				}
+			}
+			return ""
+		}
+		title := strField("title", "name", "topic")
+		body := strField("summary", "text", "claim", "objective", "goal", "description", "detail", "reason")
+		var combined string
+		switch {
+		case title != "" && body != "" && title != body:
+			combined = title + ": " + body
+		case title != "":
+			combined = title
+		case body != "":
+			combined = body
+		}
+		if combined != "" {
+			return firstLine(combined, maxRunes)
+		}
+	}
+	return firstLine(trimmed, maxRunes)
 }

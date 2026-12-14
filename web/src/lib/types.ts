@@ -252,10 +252,13 @@ export interface LiveChatSnapshot {
   worker: string;
   busy: boolean;
   turn: number;
-  phase: "thinking" | "tool" | "text" | "idle" | string;
+  phase: "thinking" | "tool" | "text" | "retrying" | "idle" | string;
   thinking?: string;
   text?: string;
   tools?: LiveToolStep[];
+  status_message?: string;
+  retrying?: boolean;
+  retry_attempt?: number;
   started_at: number;
   updated_at: number;
 }
@@ -263,7 +266,20 @@ export interface LiveChatSnapshot {
 export interface StreamProgress {
   task_id: number;
   worker: string;
-  kind: "turn_start" | "thinking_delta" | "text_delta" | "tool_use" | "tool_result" | "intercept_request" | "done" | "error" | string;
+  kind:
+    | "turn_start"
+    | "thinking_delta"
+    | "text_delta"
+    | "tool_use"
+    | "tool_result"
+    | "tool_progress"
+    | "retry"
+    | "status"
+    | "cancelled"
+    | "intercept_request"
+    | "done"
+    | "error"
+    | string;
   turn?: number;
   text?: string;
   tool?: string;
@@ -271,6 +287,9 @@ export interface StreamProgress {
   summary?: string;
   detail?: string;
   is_error?: boolean;
+  status_message?: string;
+  retry_attempt?: number;
+  retry_max?: number;
 }
 
 export interface ChatTurnTrace {
@@ -432,6 +451,22 @@ export interface CommanderMessage {
   created_at: string;
 }
 
+export interface DeliverableFile {
+  path: string;
+  name: string;
+  size: number;
+  mod_time: string;
+  previewable: boolean;
+  is_dir?: boolean;
+}
+
+export interface TaskDeliverablesResponse {
+  deliverables: DeliverableFile[];
+  shared?: DeliverableFile[];
+  unpacked?: DeliverableFile[];
+  dir?: string;
+}
+
 export interface ReportArtifactItem extends BuildArtifact {
   source_code?: string;
 }
@@ -442,6 +477,8 @@ export interface TaskReportResponse {
   artifacts: ReportArtifactItem[];
   symbols: SymbolItem[];
   markdown: string;
+  deliverables?: DeliverableFile[];
+  ai_markdown?: string;
 }
 
 export interface DepCheckItem {

@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -94,20 +93,21 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, message string, emit
 	allTools := append(BuildMainAgentTools(tc), mcpTools...)
 
 	res, runErr := RunLoop(ctx, RunOptions{
-		TaskID:      taskID,
-		Worker:      "mainagent",
-		RunDir:      taskDir,
-		Model:       m.cfg.Model,
-		System:      sysPrompt,
-		UserPrompt:  userPrompt,
-		MaxTurns:    maxTurns,
-		RunTimeout:  runTimeout,
-		Provider:    m.cfg.Provider,
-		Tools:       allTools,
-		Guard:       m.cfg.Guard,
-		Emit:        wrappedEmit,
-		OnStream:    m.cb.OnStream,
-		RecordUsage: m.cb.RecordUsage,
+		TaskID:         taskID,
+		Worker:         "mainagent",
+		RunDir:         taskDir,
+		Model:          m.cfg.Model,
+		System:         sysPrompt,
+		UserPrompt:     userPrompt,
+		MaxTurns:       maxTurns,
+		MaxTotalTokens: m.cfg.MaxTokensBudget,
+		RunTimeout:     runTimeout,
+		Provider:       m.cfg.Provider,
+		Tools:          allTools,
+		Guard:          m.cfg.Guard,
+		Emit:           wrappedEmit,
+		OnStream:       m.cb.OnStream,
+		RecordUsage:    m.cb.RecordUsage,
 	})
 	return res.FinalText, runErr
 }
@@ -124,11 +124,9 @@ func buildMainAgentSystemPrompt(ov db.GraphOverview) string {
 
 func buildMainAgentUserPrompt(ov db.GraphOverview, message string) string {
 	var b strings.Builder
-	if ovBytes, err := json.Marshal(ov); err == nil {
-		b.WriteString("【当前任务态势快照】:\n")
-		b.Write(ovBytes)
-		b.WriteString("\n\n")
-	}
+	b.WriteString("【当前任务态势摘要（如需完整详情请调用 node_detail / list_facts）】:\n")
+	b.WriteString(buildCompactGraphDigest(ov))
+	b.WriteString("\n\n")
 	b.WriteString("【操作员消息】:\n")
 	b.WriteString(strings.TrimSpace(message))
 	return b.String()

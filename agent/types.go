@@ -33,7 +33,7 @@ type ToolDef struct {
 }
 
 // StreamEvent represents a single incremental streaming chunk from an LLMProvider.
-// Kind is one of "thinking", "text", "tool_call", "usage", or "done".
+// Kind is one of "thinking", "text", "tool_call", "tool_progress", "retry", "status", "usage", or "done".
 type StreamEvent struct {
 	Kind            string    `json:"kind"`
 	Text            string    `json:"text,omitempty"`
@@ -42,6 +42,11 @@ type StreamEvent struct {
 	OutputTokens    int       `json:"output_tokens,omitempty"`
 	CacheHitTokens  int       `json:"cache_hit_tokens,omitempty"`
 	CacheMissTokens int       `json:"cache_miss_tokens,omitempty"`
+	StatusMessage   string    `json:"status_message,omitempty"`
+	RetryAttempt    int       `json:"retry_attempt,omitempty"`
+	RetryMax        int       `json:"retry_max,omitempty"`
+	ToolName        string    `json:"tool_name,omitempty"`
+	ToolArgsBytes   int       `json:"tool_args_bytes,omitempty"`
 }
 
 // LLMRequest carries the full prompt, message history, and available tools for one turn.

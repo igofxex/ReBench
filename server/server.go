@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
@@ -87,6 +89,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/graph", s.handleGetGraph)
 	mux.HandleFunc("GET /api/tasks/{id}/symbols", s.handleGetSymbols)
 	mux.HandleFunc("GET /api/tasks/{id}/artifacts", s.handleGetArtifacts)
+	mux.HandleFunc("GET /api/tasks/{id}/deliverables", s.handleListDeliverables)
+	mux.HandleFunc("GET /api/tasks/{id}/deliverables/file", s.handleServeDeliverableFile)
+	mux.HandleFunc("GET /api/tasks/{id}/deliverables/zip", s.handleDownloadDeliverablesZip)
+	mux.HandleFunc("POST /api/tasks/{id}/samples", s.handleUploadTaskSamples)
 	mux.HandleFunc("GET /api/tasks/{id}/report", s.handleGetReport)
 	mux.HandleFunc("POST /api/tasks/{id}/report/generate", s.handleGenerateReport)
 	mux.HandleFunc("GET /api/tasks/{id}/chat", s.handleGetChatHistory)
@@ -116,6 +122,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/claude-code/messages", s.handleClaudeCodeMessages)
 	mux.HandleFunc("GET /api/claude-code/stream", s.handleClaudeCodeStream)
 	mux.HandleFunc("POST /api/claude-code/chat", s.handleClaudeCodeChat)
+	mux.HandleFunc("POST /api/claude-code/cancel", s.handleClaudeCodeCancel)
 	mux.HandleFunc("DELETE /api/claude-code/messages", s.handleClaudeCodeClear)
 
 	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
@@ -231,26 +238,48 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"tasks": dtos})
 }
 
+type uploadedSampleFile struct {
+	name string
+	data []byte
+}
+
+func collectUploadedSampleHeaders(r *http.Request) []*multipart.FileHeader {
+	if r.MultipartForm == nil || r.MultipartForm.File == nil {
+		return nil
+	}
+	var out []*multipart.FileHeader
+	if files := r.MultipartForm.File["sample"]; len(files) > 0 {
+		out = append(out, files...)
+	}
+	if files := r.MultipartForm.File["samples"]; len(files) > 0 {
+		out = append(out, files...)
+	}
+	return out
+}
+
 func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	var (
-		title         string
-		goal          string
-		constraints   string
-		autoStart     = true
-		maxWorkers    int
-		maxTurns      int
-		runTimeoutSec int
-		sampleBytes   []byte
-		sampleName    string
-		hasSample     bool
+		title           string
+		goal            string
+		constraints     string
+		autoStart       = true
+		maxWorkers      int
+		maxTurns        int
+		runTimeoutSec   int
+		uploadedSamples []uploadedSampleFile
 	)
 
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	if strings.HasPrefix(ct, "multipart/form-data") {
-		if err := r.ParseMultipartForm(128 << 20); err != nil {
+		if err := r.ParseMultipartForm(32 << 20); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
 			return
 		}
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
 		title = strings.TrimSpace(r.FormValue("title"))
 		goal = strings.TrimSpace(r.FormValue("goal"))
 		constraints = strings.TrimSpace(r.FormValue("constraints"))
@@ -261,20 +290,27 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		maxTurns, _ = strconv.Atoi(strings.TrimSpace(r.FormValue("max_turns")))
 		runTimeoutSec, _ = strconv.Atoi(strings.TrimSpace(r.FormValue("run_timeout_sec")))
 
-		file, hdr, err := r.FormFile("sample")
-		if err == nil {
-			defer file.Close()
-			data, readErr := io.ReadAll(io.LimitReader(file, 128<<20))
+		headers := collectUploadedSampleHeaders(r)
+		for _, hdr := range headers {
+			file, err := hdr.Open()
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "open uploaded sample: "+err.Error())
+				return
+			}
+			data, readErr := io.ReadAll(io.LimitReader(file, maxSampleUploadBytes+1))
+			_ = file.Close()
 			if readErr != nil {
 				writeError(w, http.StatusBadRequest, "read uploaded sample: "+readErr.Error())
 				return
 			}
-			sampleBytes = data
-			sampleName = hdr.Filename
-			hasSample = true
-		} else if !errors.Is(err, http.ErrMissingFile) {
-			writeError(w, http.StatusBadRequest, "invalid sample field: "+err.Error())
-			return
+			if int64(len(data)) > maxSampleUploadBytes {
+				writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("sample %q exceeds maximum allowed size of 512MB", hdr.Filename))
+				return
+			}
+			uploadedSamples = append(uploadedSamples, uploadedSampleFile{
+				name: hdr.Filename,
+				data: data,
+			})
 		}
 	} else {
 		var body struct {
@@ -330,7 +366,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 
 	taskDir := filepath.Join(s.workDir, "tasks", strconv.FormatInt(task.ID, 10))
 	samplesDir := filepath.Join(taskDir, "samples")
-	if err := os.MkdirAll(samplesDir, 0o755); err != nil {
+	if err := ensureTaskDirs(taskDir); err != nil {
 		writeError(w, http.StatusInternalServerError, "create task directories: "+err.Error())
 		return
 	}
@@ -355,48 +391,48 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var ingestedSample *db.Sample
-	var ingestedSymbols []db.Symbol
-	if hasSample {
-		safeName := sanitizeSampleFilename(sampleName)
-		samplePath := filepath.Join(samplesDir, safeName)
-		if _, statErr := os.Stat(samplePath); statErr == nil {
-			_ = os.Chmod(samplePath, 0o644)
-		}
-		if err := os.WriteFile(samplePath, sampleBytes, 0o444); err != nil {
-			writeError(w, http.StatusInternalServerError, "save sample: "+err.Error())
-			return
-		}
-		if err := os.Chmod(samplePath, 0o444); err != nil {
-			log.Printf("[server] chmod 0444 sample %s: %v", samplePath, err)
-		}
+	var ingestedSamples []db.Sample
+	if len(uploadedSamples) > 0 {
+		for _, up := range uploadedSamples {
+			safeName := sanitizeSampleFilename(up.name)
+			samplePath := filepath.Join(samplesDir, safeName)
+			if _, statErr := os.Stat(samplePath); statErr == nil {
+				_ = os.Chmod(samplePath, 0o644)
+			}
+			if err := os.WriteFile(samplePath, up.data, 0o444); err != nil {
+				writeError(w, http.StatusInternalServerError, "save sample: "+err.Error())
+				return
+			}
+			if err := os.Chmod(samplePath, 0o444); err != nil {
+				log.Printf("[server] chmod 0444 sample %s: %v", samplePath, err)
+			}
 
-		smp, syms, err := agent.IngestSample(ctx, s.db, task.ID, samplePath, sampleName)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "ingest sample: "+err.Error())
-			return
-		}
-		ingestedSample = &smp
-		ingestedSymbols = syms
+			smp, syms, err := agent.IngestSample(ctx, s.db, task.ID, samplePath, up.name)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "ingest sample: "+err.Error())
+				return
+			}
+			ingestedSamples = append(ingestedSamples, smp)
 
-		if s.engine != nil {
-			meta, _ := json.Marshal(map[string]any{
-				"sample_id": smp.ID,
-				"sha256":    smp.SHA256,
-				"format":    smp.Format,
-				"arch":      smp.Arch,
-				"bits":      smp.Bits,
-				"stripped":  smp.Stripped,
-				"symbols":   len(ingestedSymbols),
-			})
-			s.engine.EmitActivity(ctx, db.Activity{
-				TaskID:   task.ID,
-				Worker:   "system",
-				Kind:     "text",
-				Summary:  fmt.Sprintf("Sample ingested: %s (%s %s/%dbit, stripped=%v, %d symbols)", smp.Name, smp.Format, smp.Arch, smp.Bits, smp.Stripped, len(ingestedSymbols)),
-				Detail:   fmt.Sprintf("sha256=%s path=%s entry=%s", smp.SHA256, smp.FilePath, smp.EntryVA),
-				Metadata: meta,
-			})
+			if s.engine != nil {
+				meta, _ := json.Marshal(map[string]any{
+					"sample_id": smp.ID,
+					"sha256":    smp.SHA256,
+					"format":    smp.Format,
+					"arch":      smp.Arch,
+					"bits":      smp.Bits,
+					"stripped":  smp.Stripped,
+					"symbols":   len(syms),
+				})
+				s.engine.EmitActivity(ctx, db.Activity{
+					TaskID:   task.ID,
+					Worker:   "system",
+					Kind:     "text",
+					Summary:  fmt.Sprintf("Sample ingested: %s (%s %s/%dbit, stripped=%v, %d symbols)", smp.Name, smp.Format, smp.Arch, smp.Bits, smp.Stripped, len(syms)),
+					Detail:   fmt.Sprintf("sha256=%s path=%s entry=%s", smp.SHA256, smp.FilePath, smp.EntryVA),
+					Metadata: meta,
+				})
+			}
 		}
 	} else if s.engine != nil {
 		s.engine.EmitActivity(ctx, db.Activity{
@@ -421,8 +457,10 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	}
 	dto := s.enrichTask(ctx, task)
 	resp := map[string]any{"task": dto}
-	if ingestedSample != nil {
-		resp["sample"] = ingestedSample
+	if len(ingestedSamples) > 0 {
+		first := ingestedSamples[0]
+		resp["sample"] = &first
+		resp["samples"] = ingestedSamples
 	}
 	writeJSON(w, http.StatusCreated, resp)
 }
@@ -1203,20 +1241,24 @@ func parseConstraints(raw string) []parsedConstraint {
 }
 
 func sanitizeSampleFilename(name string) string {
-	base := filepath.Base(strings.TrimSpace(name))
-	if base == "" || base == "." || base == ".." || base == "/" || base == "\\" {
+	norm := strings.ReplaceAll(strings.TrimSpace(name), "\\", "/")
+	base := path.Base(norm)
+	if base == "" || base == "." || base == ".." || base == "/" {
 		return "sample.bin"
 	}
 	var b strings.Builder
 	for _, r := range base {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
-			b.WriteRune(r)
-		} else {
+		switch {
+		case r == utf8.RuneError || r == 0 || r < 0x20 || r == 0x7f:
 			b.WriteByte('_')
+		case r == '/' || r == '\\' || r == '<' || r == '>' || r == ':' || r == '"' || r == '|' || r == '?' || r == '*':
+			b.WriteByte('_')
+		default:
+			b.WriteRune(r)
 		}
 	}
-	res := strings.Trim(b.String(), ".")
-	if res == "" {
+	res := strings.Trim(b.String(), ". \t")
+	if res == "" || res == "." || res == ".." {
 		return "sample.bin"
 	}
 	return res

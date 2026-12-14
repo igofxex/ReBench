@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   Activity,
+  Archive,
   Binary,
   Check,
   CheckCircle2,
@@ -11,6 +12,7 @@ import {
   Download,
   FileCode2,
   FileText,
+  FolderOpen,
   Hammer,
   Loader2,
   Maximize2,
@@ -19,18 +21,24 @@ import {
   RefreshCw,
   Send,
   Sparkles,
+  Square,
 } from "lucide-react";
 import {
+  cancelClaudeCodeChat,
   generateTaskReport,
-  getClaudeCodeMessages,
+  getClaudeCodeThread,
+  getDeliverableFileUrl,
+  getDeliverablesZipUrl,
   getTaskChatHistory,
   getTaskReport,
-  sendClaudeCodeChat,
+  sendClaudeCodeChatAsync,
   sendTaskChat,
 } from "@/lib/api";
+import { isPageVisible } from "@/lib/cache";
 import { computeCoverage, extractNodeText, formatBytes, formatTime } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import type { ChatTurn, TaskReportResponse } from "@/lib/types";
+import type { ChatTurn, ChatTurnTrace, LiveChatSnapshot, StreamProgress, TaskReportResponse } from "@/lib/types";
+import { applyStreamProgress, CompletedTraceDisclosure, LiveAgentTraceCard } from "./live-agent-trace";
 import { Markdown } from "./markdown";
 import { StatusBadge } from "./status-badge";
 
@@ -38,7 +46,10 @@ export function ReportWorkbench({ taskId }: { taskId: string }) {
   const { t } = useI18n();
 
   const [report, setReport] = useState<TaskReportResponse | null>(null);
-  const [markdown, setMarkdown] = useState<string>("");
+  const [templateMarkdown, setTemplateMarkdown] = useState<string>("");
+  const [aiMarkdown, setAiMarkdown] = useState<string>("");
+  const [reportSource, setReportSource] = useState<"ai" | "template">("template");
+  const userToggledSourceRef = useRef(false);
   const [activeTab, setActiveTab] = useState<"structured" | "markdown">("structured");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -49,6 +60,9 @@ export function ReportWorkbench({ taskId }: { taskId: string }) {
   // Persistent Interactive Deep-Dive Chat (Claude Code Super-Agent or MainAgent)
   const [chatAgentMode, setChatAgentMode] = useState<"claudecode" | "mainagent">("claudecode");
   const [claudeTurns, setClaudeTurns] = useState<ChatTurn[]>([]);
+  const [claudeBusy, setClaudeBusy] = useState(false);
+  const [claudeCancelling, setClaudeCancelling] = useState(false);
+  const [liveClaudeTrace, setLiveClaudeTrace] = useState<LiveChatSnapshot | null>(null);
   const [mainTurns, setMainTurns] = useState<ChatTurn[]>([]);
   const [chatInput, setChatInput] = useState("");
   const [chatSending, setChatSending] = useState(false);
@@ -56,6 +70,7 @@ export function ReportWorkbench({ taskId }: { taskId: string }) {
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
 
   const chatTurns = chatAgentMode === "claudecode" ? claudeTurns : mainTurns;
+  const displayedMarkdown = reportSource === "ai" && aiMarkdown ? aiMarkdown : templateMarkdown;
 
   // Resizable 2-Pane Split
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -65,13 +80,19 @@ export function ReportWorkbench({ taskId }: { taskId: string }) {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [rep, hist, ccHist] = await Promise.all([
+      const [rep, hist, ccThread] = await Promise.all([
         getTaskReport(taskId),
         getTaskChatHistory(taskId).catch(() => []),
-        getClaudeCodeMessages(taskId).catch(() => []),
+        getClaudeCodeThread(taskId).catch(() => ({ messages: [], busy: false, live: null })),
       ]);
       setReport(rep);
-      setMarkdown(rep.markdown || "");
+      setTemplateMarkdown(rep.markdown || "");
+      if (rep.ai_markdown && rep.ai_markdown.trim()) {
+        setAiMarkdown(rep.ai_markdown);
+        if (!userToggledSourceRef.current) {
+          setReportSource("ai");
+        }
+      }
       setMainTurns(
         hist.map((m) => ({
           id: `db-${m.id}`,
@@ -80,12 +101,15 @@ export function ReportWorkbench({ taskId }: { taskId: string }) {
           timestamp: m.created_at,
         })),
       );
+      setClaudeBusy(ccThread.busy);
+      setLiveClaudeTrace(ccThread.live?.busy ? ccThread.live : null);
       setClaudeTurns(
-        ccHist.map((m) => ({
+        ccThread.messages.map((m) => ({
           id: `cc-${m.id}`,
           role: m.role === "assistant" ? "assistant" : "user",
           content: m.content,
           timestamp: m.created_at,
+          trace: (m.metadata as ChatTurnTrace | undefined) ?? undefined,
         })),
       );
       setError(null);
@@ -100,12 +124,140 @@ export function ReportWorkbench({ taskId }: { taskId: string }) {
     void loadData();
   }, [loadData]);
 
+  // Real-time SSE stream for Claude Code chat in ReportWorkbench
+  useEffect(() => {
+    let cancelled = false;
+    let es: EventSource | null = null;
+    let reconnectTimer: number | null = null;
+
+    const connect = () => {
+      if (cancelled) return;
+      if (es) es.close();
+      const url = `/api/claude-code/stream?task_id=${Number(taskId)}`;
+      es = new EventSource(url);
+
+      es.addEventListener("snapshot", (evt) => {
+        if (cancelled) return;
+        try {
+          const snap = JSON.parse((evt as MessageEvent).data) as LiveChatSnapshot;
+          if (snap?.busy) {
+            setLiveClaudeTrace(snap);
+            setClaudeBusy(true);
+          }
+        } catch {
+          // ignore
+        }
+      });
+
+      es.addEventListener("live_delta", (evt) => {
+        if (cancelled) return;
+        try {
+          const ev = JSON.parse((evt as MessageEvent).data) as StreamProgress;
+          if (!ev || !ev.kind) return;
+          if (ev.worker === "claudecode") {
+            setLiveClaudeTrace((prev) => applyStreamProgress(prev, ev));
+            if (ev.kind === "done" || ev.kind === "error" || ev.kind === "cancelled") {
+              setClaudeBusy(false);
+              setClaudeCancelling(false);
+              void getClaudeCodeThread(taskId)
+                .then((thread) => {
+                  setClaudeTurns(
+                    thread.messages.map((m) => ({
+                      id: `cc-${m.id}`,
+                      role: m.role === "assistant" ? "assistant" : "user",
+                      content: m.content,
+                      timestamp: m.created_at,
+                      trace: (m.metadata as ChatTurnTrace | undefined) ?? undefined,
+                    })),
+                  );
+                })
+                .catch(() => {});
+              void getTaskReport(taskId)
+                .then((fresh) => {
+                  setReport(fresh);
+                  setTemplateMarkdown(fresh.markdown || "");
+                  if (fresh.ai_markdown && fresh.ai_markdown.trim()) {
+                    setAiMarkdown(fresh.ai_markdown);
+                  }
+                })
+                .catch(() => {});
+            } else {
+              setClaudeBusy(true);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      });
+
+      es.onerror = () => {
+        if (cancelled) return;
+        if (es && es.readyState === EventSource.CLOSED) {
+          es.close();
+          if (reconnectTimer === null) {
+            reconnectTimer = window.setTimeout(() => {
+              reconnectTimer = null;
+              connect();
+            }, 2500);
+          }
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      cancelled = true;
+      if (es) es.close();
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+    };
+  }, [taskId]);
+
+  // Fallback poll while Claude Code is running
+  useEffect(() => {
+    if (!claudeBusy) return;
+    const timer = window.setInterval(() => {
+      if (!isPageVisible()) return;
+      getClaudeCodeThread(taskId)
+        .then((thread) => {
+          setClaudeBusy(thread.busy);
+          if (thread.live?.busy) {
+            setLiveClaudeTrace((prev) => {
+              if (!prev || (thread.live!.updated_at || 0) >= (prev.updated_at || 0)) {
+                return thread.live!;
+              }
+              return prev;
+            });
+          } else if (!thread.busy) {
+            setLiveClaudeTrace(null);
+            setClaudeCancelling(false);
+          }
+          setClaudeTurns(
+            thread.messages.map((m) => ({
+              id: `cc-${m.id}`,
+              role: m.role === "assistant" ? "assistant" : "user",
+              content: m.content,
+              timestamp: m.created_at,
+              trace: (m.metadata as ChatTurnTrace | undefined) ?? undefined,
+            })),
+          );
+        })
+        .catch(() => {});
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [claudeBusy, taskId]);
+
   useEffect(() => {
     const el = chatScrollRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [chatTurns.length]);
+  }, [
+    chatTurns.length,
+    liveClaudeTrace?.thinking?.length,
+    liveClaudeTrace?.text?.length,
+    liveClaudeTrace?.tools?.length,
+    liveClaudeTrace?.busy,
+  ]);
 
   const startResize = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
@@ -146,12 +298,12 @@ export function ReportWorkbench({ taskId }: { taskId: string }) {
   };
 
   const handleDownloadMd = () => {
-    if (!markdown) return;
-    const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+    if (!displayedMarkdown) return;
+    const blob = new Blob([displayedMarkdown], { type: "text/markdown;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `rebench-task-${taskId}-report.md`;
+    a.download = `rebench-task-${taskId}-${reportSource === "ai" && aiMarkdown ? "ai-report" : "report"}.md`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -165,10 +317,17 @@ export function ReportWorkbench({ taskId }: { taskId: string }) {
     try {
       const res = await generateTaskReport(taskId);
       if (res.markdown) {
-        setMarkdown(res.markdown);
+        setAiMarkdown(res.markdown);
+        setReportSource("ai");
+        userToggledSourceRef.current = true;
         setActiveTab("markdown");
       }
-      await loadData();
+      // Refresh report metadata & deliverables without overwriting aiMarkdown
+      const freshReport = await getTaskReport(taskId).catch(() => null);
+      if (freshReport) {
+        setReport(freshReport);
+        setTemplateMarkdown(freshReport.markdown || "");
+      }
     } catch (err) {
       setChatErr(err instanceof Error ? err.message : "Failed to synthesize report");
     } finally {
@@ -176,9 +335,20 @@ export function ReportWorkbench({ taskId }: { taskId: string }) {
     }
   };
 
+  const handleCancelClaude = async () => {
+    if (claudeCancelling) return;
+    setClaudeCancelling(true);
+    try {
+      await cancelClaudeCodeChat(Number(taskId));
+    } catch (err) {
+      setChatErr(err instanceof Error ? err.message : "Failed to cancel Claude Code");
+      setClaudeCancelling(false);
+    }
+  };
+
   const sendMessage = async (msgText: string) => {
     const trimmed = msgText.trim();
-    if (!trimmed || chatSending) return;
+    if (!trimmed || chatSending || (chatAgentMode === "claudecode" && claudeBusy)) return;
     setChatSending(true);
     setChatErr(null);
     const modeAtSend = chatAgentMode;
@@ -191,9 +361,22 @@ export function ReportWorkbench({ taskId }: { taskId: string }) {
     };
     setter((prev) => [...prev, userTurn]);
     setChatInput("");
-    try {
-      if (modeAtSend === "claudecode") {
-        const res = await sendClaudeCodeChat(trimmed, Number(taskId));
+
+    if (modeAtSend === "claudecode") {
+      setLiveClaudeTrace({
+        task_id: Number(taskId),
+        worker: "claudecode",
+        busy: true,
+        turn: 1,
+        phase: "thinking",
+        thinking: "",
+        text: "",
+        tools: [],
+        started_at: Date.now(),
+        updated_at: Date.now(),
+      });
+      try {
+        const res = await sendClaudeCodeChatAsync(trimmed, Number(taskId));
         if (res.messages && res.messages.length > 0) {
           setClaudeTurns(
             res.messages.map((m) => ({
@@ -201,28 +384,59 @@ export function ReportWorkbench({ taskId }: { taskId: string }) {
               role: m.role === "assistant" ? "assistant" : "user",
               content: m.content,
               timestamp: m.created_at,
+              trace: (m.metadata as ChatTurnTrace | undefined) ?? undefined,
             })),
           );
-        } else {
-          setClaudeTurns((prev) => [
-            ...prev,
-            { id: `cc-a-${Date.now()}`, role: "assistant", content: res.reply, timestamp: new Date().toISOString() },
-          ]);
         }
-      } else {
-        const res = await sendTaskChat(taskId, trimmed);
-        setMainTurns((prev) => [
-          ...prev,
-          {
-            id: `a-${Date.now()}`,
-            role: "assistant",
-            content: res.reply,
-            timestamp: new Date().toISOString(),
-          },
-        ]);
+        if (res.accepted || res.busy) {
+          setClaudeBusy(true);
+        } else {
+          if (res.reply && (!res.messages || res.messages.length === 0)) {
+            setClaudeTurns((prev) => [
+              ...prev,
+              { id: `cc-a-${Date.now()}`, role: "assistant", content: res.reply!, timestamp: new Date().toISOString() },
+            ]);
+          }
+          setClaudeBusy(false);
+          setLiveClaudeTrace(null);
+          const freshReport = await getTaskReport(taskId).catch(() => null);
+          if (freshReport) {
+            setReport(freshReport);
+            setTemplateMarkdown(freshReport.markdown || "");
+          }
+        }
+      } catch (err) {
+        const thread = await getClaudeCodeThread(taskId).catch(() => null);
+        if (thread?.busy) {
+          setClaudeBusy(true);
+          if (thread.live?.busy) setLiveClaudeTrace(thread.live);
+        } else {
+          setLiveClaudeTrace(null);
+          setChatErr(err instanceof Error ? err.message : "Chat failed");
+          setChatInput(trimmed);
+        }
+      } finally {
+        setChatSending(false);
       }
-      const freshReport = await getTaskReport(taskId);
-      setReport(freshReport);
+      return;
+    }
+
+    try {
+      const res = await sendTaskChat(taskId, trimmed);
+      setMainTurns((prev) => [
+        ...prev,
+        {
+          id: `a-${Date.now()}`,
+          role: "assistant",
+          content: res.reply,
+          timestamp: new Date().toISOString(),
+        },
+      ]);
+      const freshReport = await getTaskReport(taskId).catch(() => null);
+      if (freshReport) {
+        setReport(freshReport);
+        setTemplateMarkdown(freshReport.markdown || "");
+      }
     } catch (err) {
       setChatErr(err instanceof Error ? err.message : "Chat failed");
       setChatInput(trimmed);
@@ -265,6 +479,7 @@ export function ReportWorkbench({ taskId }: { taskId: string }) {
   const artifacts = report?.artifacts ?? [];
   const symbols = report?.symbols ?? [];
   const samples = graph?.samples ?? [];
+  const deliverables = report?.deliverables ?? [];
 
   const showReport = focusedPane === null || focusedPane === "report";
   const showChat = focusedPane === null || focusedPane === "chat";
@@ -296,7 +511,7 @@ export function ReportWorkbench({ taskId }: { taskId: string }) {
 
           <button
             type="button"
-            onClick={() => void handleCopy("md", markdown)}
+            onClick={() => void handleCopy("md", displayedMarkdown)}
             className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1.5 text-xs font-medium hover:bg-accent transition-colors cursor-pointer"
           >
             {copiedKey === "md" ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
@@ -329,6 +544,42 @@ export function ReportWorkbench({ taskId }: { taskId: string }) {
           </button>
         </div>
       </div>
+
+      {/* Top Deliverables Quick-View & One-Click Download Bar */}
+      {deliverables.length > 0 && (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-teal-50/40 dark:bg-teal-500/10 px-4 py-2">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+            <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold text-teal-800 dark:text-teal-200 mr-1">
+              <FolderOpen className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+              {t("report.deliverablesBar")} ({deliverables.length}):
+            </span>
+            {deliverables.slice(0, 8).map((file) => (
+              <a
+                key={file.path}
+                href={getDeliverableFileUrl(taskId, file.path, "deliverables", true)}
+                download={file.name}
+                title={`${file.path} (${formatBytes(file.size)})`}
+                className="inline-flex items-center gap-1 rounded-full border border-teal-500/35 bg-background px-2.5 py-0.5 font-mono text-[11px] text-foreground hover:bg-accent transition-colors"
+              >
+                <Download className="h-3 w-3 text-teal-600 dark:text-teal-400" />
+                <span className="max-w-[160px] truncate">{file.name}</span>
+                <span className="text-[10px] text-muted-foreground">{formatBytes(file.size)}</span>
+              </a>
+            ))}
+            {deliverables.length > 8 && (
+              <span className="font-mono text-[10px] text-muted-foreground">+{deliverables.length - 8} more</span>
+            )}
+          </div>
+          <a
+            href={getDeliverablesZipUrl(taskId)}
+            download
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-primary px-3 py-1 font-mono text-[11px] font-semibold text-primary-foreground hover:opacity-90 transition-opacity"
+          >
+            <Archive className="h-3.5 w-3.5" />
+            {t("wb.left.downloadAllZip")}
+          </a>
+        </div>
+      )}
 
       {/* Resizable 2-Pane Body */}
       <div
@@ -383,8 +634,49 @@ export function ReportWorkbench({ taskId }: { taskId: string }) {
 
             <div className="flex-1 overflow-y-auto p-4 space-y-5">
               {activeTab === "markdown" ? (
-                <div className="rounded-xl border border-border bg-card p-6 shadow-xs">
-                  <Markdown text={markdown} />
+                <div className="space-y-3">
+                  {aiMarkdown && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/35 px-3 py-2">
+                      <div className="inline-flex rounded-md border border-border bg-background p-0.5 font-mono text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            userToggledSourceRef.current = true;
+                            setReportSource("ai");
+                          }}
+                          className={`inline-flex items-center gap-1 rounded px-2.5 py-1 transition-colors cursor-pointer ${
+                            reportSource === "ai"
+                              ? "bg-primary text-primary-foreground font-semibold"
+                              : "text-muted-foreground hover:text-foreground"
+                          }`}
+                        >
+                          <Sparkles className="h-3 w-3" />
+                          {t("report.aiReport")}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            userToggledSourceRef.current = true;
+                            setReportSource("template");
+                          }}
+                          className={`inline-flex items-center gap-1 rounded px-2.5 py-1 transition-colors cursor-pointer ${
+                            reportSource === "template"
+                              ? "bg-primary text-primary-foreground font-semibold"
+                              : "text-muted-foreground hover:text-foreground"
+                          }`}
+                        >
+                          <FileText className="h-3 w-3" />
+                          {t("report.templateReport")}
+                        </button>
+                      </div>
+                      <span className="font-mono text-[10px] text-muted-foreground">
+                        {reportSource === "ai" ? "AI 综合润色版本" : "结构化自动生成模板"}
+                      </span>
+                    </div>
+                  )}
+                  <div className="rounded-xl border border-border bg-card p-6 shadow-xs">
+                    <Markdown text={displayedMarkdown} />
+                  </div>
                 </div>
               ) : (
                 <>
@@ -664,37 +956,47 @@ export function ReportWorkbench({ taskId }: { taskId: string }) {
             </div>
 
             <div ref={chatScrollRef} className="flex-1 overflow-y-auto p-3.5 space-y-3">
-              {chatTurns.length === 0 ? (
+              {chatTurns.length === 0 && !(chatAgentMode === "claudecode" && liveClaudeTrace?.busy) ? (
                 <div className="py-12 text-center font-mono text-xs text-muted-foreground">
                   {t("wb.right.chatEmpty")}
                 </div>
               ) : (
-                chatTurns.map((turn) => (
-                  <div
-                    key={turn.id}
-                    className={`rb-enter rounded-xl border p-3 text-xs leading-relaxed ${
-                      turn.role === "user"
-                        ? "ml-6 border-teal-500/35 bg-teal-50 text-foreground dark:bg-teal-500/15"
-                        : "mr-4 border-border bg-card text-foreground shadow-2xs"
-                    }`}
-                  >
-                    <div className="mb-1 flex items-center justify-between font-mono text-[10px] text-muted-foreground">
-                      <span className={turn.role === "user" ? "font-semibold text-teal-700 dark:text-teal-300" : "font-semibold text-emerald-700 dark:text-emerald-300"}>
-                        {turn.role === "user"
-                          ? t("wb.right.operator")
-                          : chatAgentMode === "claudecode"
-                            ? t("cc.agentTag")
-                            : t("wb.right.mainagent")}
-                      </span>
-                      <span>{formatTime(turn.timestamp)}</span>
+                <>
+                  {chatTurns.map((turn) => (
+                    <div
+                      key={turn.id}
+                      className={`rb-enter rounded-xl border p-3 text-xs leading-relaxed ${
+                        turn.role === "user"
+                          ? "ml-6 border-teal-500/35 bg-teal-50 text-foreground dark:bg-teal-500/15"
+                          : "mr-4 border-border bg-card text-foreground shadow-2xs"
+                      }`}
+                    >
+                      <div className="mb-1 flex items-center justify-between font-mono text-[10px] text-muted-foreground">
+                        <span className={turn.role === "user" ? "font-semibold text-teal-700 dark:text-teal-300" : "font-semibold text-emerald-700 dark:text-emerald-300"}>
+                          {turn.role === "user"
+                            ? t("wb.right.operator")
+                            : chatAgentMode === "claudecode"
+                              ? t("cc.agentTag")
+                              : t("wb.right.mainagent")}
+                        </span>
+                        <span>{formatTime(turn.timestamp)}</span>
+                      </div>
+                      {turn.role === "assistant" && turn.trace && <CompletedTraceDisclosure trace={turn.trace} />}
+                      {turn.role === "assistant" ? (
+                        <Markdown text={turn.content} compact />
+                      ) : (
+                        <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.content}</div>
+                      )}
                     </div>
-                    {turn.role === "assistant" ? (
-                      <Markdown text={turn.content} compact />
-                    ) : (
-                      <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.content}</div>
-                    )}
-                  </div>
-                ))
+                  ))}
+                  {chatAgentMode === "claudecode" && liveClaudeTrace?.busy && (
+                    <LiveAgentTraceCard
+                      live={liveClaudeTrace}
+                      onCancel={() => void handleCancelClaude()}
+                      cancelling={claudeCancelling}
+                    />
+                  )}
+                </>
               )}
             </div>
 
@@ -708,6 +1010,12 @@ export function ReportWorkbench({ taskId }: { taskId: string }) {
               {chatErr && (
                 <div className="rounded border border-rose-500/40 bg-rose-50 px-2.5 py-1 font-mono text-[11px] text-rose-700 dark:bg-rose-500/15 dark:text-rose-300">
                   {chatErr}
+                </div>
+              )}
+              {(chatSending || (chatAgentMode === "claudecode" && claudeBusy)) && (
+                <div className="flex items-center gap-1.5 font-mono text-[11px] text-teal-700 dark:text-teal-300">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <span>正在后台协同推理与调用工具，实时流式输出中...</span>
                 </div>
               )}
               <div className="flex gap-2 items-end">
@@ -724,12 +1032,27 @@ export function ReportWorkbench({ taskId }: { taskId: string }) {
                   placeholder={`${t("wb.right.chatPlaceholder")} (Shift+Enter 换行)`}
                   className="min-w-0 flex-1 resize-y max-h-36 rounded-md border border-input bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
                 />
+                {chatAgentMode === "claudecode" && (claudeBusy || liveClaudeTrace?.busy) && (
+                  <button
+                    type="button"
+                    disabled={claudeCancelling}
+                    onClick={() => void handleCancelClaude()}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-500/45 bg-rose-500/15 px-3 py-2 font-mono text-xs font-semibold text-rose-700 hover:bg-rose-500/25 dark:text-rose-300 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                    {claudeCancelling ? t("cc.stopping") : t("cc.stop")}
+                  </button>
+                )}
                 <button
                   type="submit"
-                  disabled={chatSending || !chatInput.trim()}
+                  disabled={chatSending || (chatAgentMode === "claudecode" && claudeBusy) || !chatInput.trim()}
                   className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-primary px-3.5 py-2 font-mono text-xs font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50 cursor-pointer"
                 >
-                  {chatSending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                  {chatSending || (chatAgentMode === "claudecode" && claudeBusy) ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Send className="h-3.5 w-3.5" />
+                  )}
                   {t("wb.right.chatSend")}
                 </button>
               </div>

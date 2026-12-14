@@ -93,7 +93,7 @@ func (d *DB) UpsertSample(ctx context.Context, s Sample) (Sample, error) {
 	if s.Arch == "" {
 		s.Arch = "unknown"
 	}
-	if s.Bits == 0 {
+	if s.Bits == 0 && s.Arch != "noarch" && (s.Format == "ELF" || s.Format == "PE" || s.Format == "Mach-O") {
 		s.Bits = 64
 	}
 	meta := normalizeJSON(s.Metadata, "{}")

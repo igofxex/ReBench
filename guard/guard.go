@@ -36,9 +36,10 @@ type HookEvent struct {
 
 // HookResult specifies whether a tool call is allowed or blocked.
 type HookResult struct {
-	Decision string // "" (allow) | "block"
-	Message  string
-	RuleName string
+	Decision     string // "" (allow) | "block"
+	Message      string
+	RuleName     string
+	WaitDuration time.Duration
 }
 
 // AuditEntry records one gated tool call in memory.
@@ -132,7 +133,9 @@ func (g *Guard) PreToolUse(ctx context.Context, ev HookEvent) HookResult {
 			return g.block(ev.ToolName, systemBlockMessage(reason), cmd, dec.RuleName)
 		}
 
+		askStart := time.Now()
 		approved, err := g.interceptor.HandleAsk(ctx, ev.TaskID, ev.IntentID, ev.Worker, ev.ToolName, ev.Input, dec)
+		waitDur := time.Since(askStart)
 		if err != nil || !approved {
 			reason := "人工审批未通过（用户拒绝或任务已取消）"
 			if errors.Is(err, ErrApprovalTimeout) {
@@ -148,7 +151,9 @@ func (g *Guard) PreToolUse(ctx context.Context, ev HookEvent) HookResult {
 				Reason:   reason,
 				Command:  cmd,
 			})
-			return g.block(ev.ToolName, systemBlockMessage(reason), cmd, dec.RuleName)
+			res := g.block(ev.ToolName, systemBlockMessage(reason), cmd, dec.RuleName)
+			res.WaitDuration = waitDur
+			return res
 		}
 
 		g.interceptor.LogAudit(ctx, AuditRecord{
@@ -162,7 +167,7 @@ func (g *Guard) PreToolUse(ctx context.Context, ev HookEvent) HookResult {
 			Command:  cmd,
 		})
 		g.record(ev.ToolName, "allow", dec.RuleName, dec.Reason, cmd)
-		return HookResult{}
+		return HookResult{WaitDuration: waitDur}
 
 	default: // "allow"
 		if dec.RuleName != "" {

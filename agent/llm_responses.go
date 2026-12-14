@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 )
 
 // OpenAIResponsesProvider streams completions from an OpenAI Responses API (/v1/responses) endpoint.
@@ -175,6 +176,12 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req LLMRequest, on
 	if client == nil {
 		client = &http.Client{Timeout: defaultHTTPTimeout}
 	}
+	emit := func(ev StreamEvent) {
+		if onEvent != nil {
+			onEvent(ev)
+		}
+	}
+
 	resp, err := doHTTPStreamWithRetry(ctx, client, "openai_responses", func() (*http.Request, error) {
 		r, rErr := http.NewRequestWithContext(ctx, http.MethodPost, p.endpointURL(), bytes.NewReader(bodyBytes))
 		if rErr != nil {
@@ -186,17 +193,18 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req LLMRequest, on
 			r.Header.Set("Authorization", "Bearer "+p.APIKey)
 		}
 		return r, nil
+	}, func(attempt, maxAttempts int, wait time.Duration, reason string) {
+		emit(StreamEvent{
+			Kind:          "retry",
+			RetryAttempt:  attempt,
+			RetryMax:      maxAttempts,
+			StatusMessage: fmt.Sprintf("LLM 请求重试 (%d/%d)，%s 后重试: %s", attempt, maxAttempts, wait, reason),
+		})
 	})
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-
-	emit := func(ev StreamEvent) {
-		if onEvent != nil {
-			onEvent(ev)
-		}
-	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "application/json") && !strings.Contains(ct, "text/event-stream") {
@@ -208,12 +216,14 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req LLMRequest, on
 	}
 
 	type pendingRespCall struct {
-		order   int
-		itemID  string
-		callID  string
-		name    string
-		args    strings.Builder
-		emitted bool
+		order             int
+		itemID            string
+		callID            string
+		name              string
+		args              strings.Builder
+		emitted           bool
+		lastProgressBytes int
+		lastProgressAt    time.Time
 	}
 
 	callsByOrder := map[int]*pendingRespCall{}
@@ -246,7 +256,7 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req LLMRequest, on
 		if ord >= nextOrder {
 			nextOrder = ord + 1
 		}
-		pc := &pendingRespCall{order: ord, itemID: itemID}
+		pc := &pendingRespCall{order: ord, itemID: itemID, lastProgressAt: time.Now()}
 		callsByOrder[ord] = pc
 		if itemID != "" {
 			callsByItemID[itemID] = pc
@@ -369,6 +379,21 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req LLMRequest, on
 					if ev.Delta != "" {
 						pc := getOrCreateCall(ev.OutputIndex, ev.ItemID)
 						pc.args.WriteString(ev.Delta)
+						curLen := pc.args.Len()
+						if curLen-pc.lastProgressBytes >= 2048 || (curLen > pc.lastProgressBytes && time.Since(pc.lastProgressAt) >= 500*time.Millisecond) {
+							pc.lastProgressBytes = curLen
+							pc.lastProgressAt = time.Now()
+							toolName := pc.name
+							if toolName == "" {
+								toolName = "tool"
+							}
+							emit(StreamEvent{
+								Kind:          "tool_progress",
+								ToolName:      toolName,
+								ToolArgsBytes: curLen,
+								StatusMessage: fmt.Sprintf("正在生成工具参数 %s (%.1f KB)...", toolName, float64(curLen)/1024.0),
+							})
+						}
 					}
 				case "response.function_call_arguments.done":
 					pc := getOrCreateCall(ev.OutputIndex, ev.ItemID)

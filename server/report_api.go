@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -164,13 +166,27 @@ func (s *Server) handleGetReport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	md := buildReportMarkdown(ov, arts, notableSyms)
+	taskDir := strings.TrimSpace(ov.Task.WorkDir)
+	if taskDir == "" {
+		taskDir = filepath.Join(s.workDir, "tasks", strconv.FormatInt(taskID, 10))
+	}
+	deliverablesDir := filepath.Join(taskDir, "deliverables")
+	deliverables := listDirFiles(deliverablesDir)
+
+	var aiMarkdown string
+	if rawReport, rErr := os.ReadFile(filepath.Join(deliverablesDir, "REPORT.md")); rErr == nil {
+		aiMarkdown = strings.TrimSpace(string(rawReport))
+	}
+
+	md := buildReportMarkdown(ov, arts, notableSyms, deliverables)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"task":        s.enrichTask(ctx, ov.Task),
-		"graph":       ov,
-		"artifacts":   arts,
-		"symbols":     notableSyms,
-		"markdown":    md,
+		"task":         s.enrichTask(ctx, ov.Task),
+		"graph":        ov,
+		"artifacts":    arts,
+		"symbols":      notableSyms,
+		"deliverables": deliverables,
+		"markdown":     md,
+		"ai_markdown":  aiMarkdown,
 	})
 }
 
@@ -188,7 +204,7 @@ func (s *Server) handleGenerateReport(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
-	prompt := "请基于当前任务的全部已确认结论(conclusions)、关键事实(facts)、恢复符号(symbols)以及编译验证产物(build_artifacts)，为操作员生成一份结构清晰、技术严谨的 Markdown 格式《逆向工程最终分析报告》，包含：1) 执行摘要与样本元信息；2) 核心算法/逻辑还原说明与关键汇编/符号锚点；3) 动态调试与编译差分验证结果；4) 可复用还原源码与关键遗留提示。"
+	prompt := "请基于当前任务的全部已确认结论(conclusions)、关键事实(facts)、恢复符号(symbols)、交付产物(deliverables)及验证结果，生成一份**简明、结论先行、可直接交付给决策者/工程师**的 Markdown 分析报告（不要废话和套话），严格按以下结构组织：\n1. **执行摘要与核心结论 (TL;DR)**：3-5 条核心结论直给答案；\n2. **交付产物清单**：列出 `deliverables/` 中的关键文件相对路径与用途；\n3. **关键证据与验证结果**：列出经验证的关键技术事实、地址/符号锚点与差分/运行结果（冗长代码或细节请精简或折叠）；\n4. **后续建议 / 遗留项**（如有，简短列出）。"
 	if strings.TrimSpace(body.Focus) != "" {
 		prompt += "\n补充关注重点：" + strings.TrimSpace(body.Focus)
 	}
@@ -202,9 +218,22 @@ func (s *Server) handleGenerateReport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+
+	savedPath := ""
+	if taskDir, tdErr := s.resolveTaskDir(r.Context(), taskID); tdErr == nil && taskDir != "" {
+		deliverablesDir := filepath.Join(taskDir, "deliverables")
+		if mkErr := os.MkdirAll(deliverablesDir, 0o755); mkErr == nil {
+			reportFile := filepath.Join(deliverablesDir, "REPORT.md")
+			if wErr := os.WriteFile(reportFile, []byte(strings.TrimSpace(reply)+"\n"), 0o644); wErr == nil {
+				savedPath = "REPORT.md"
+			}
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":       true,
-		"markdown": reply,
+		"ok":         true,
+		"markdown":   reply,
+		"saved_path": savedPath,
 	})
 }
 
@@ -227,25 +256,37 @@ func extractNodeSummaryField(payload json.RawMessage) (title, detail, evidence s
 	return title, detail, evidence
 }
 
-func buildReportMarkdown(ov db.GraphOverview, arts []reportArtifactItem, syms []db.Symbol) string {
-	var b strings.Builder
-	b.WriteString(fmt.Sprintf("# ReBench 逆向工程分析报告 · #%d %s\n\n", ov.Task.ID, ov.Task.Title))
-	b.WriteString(fmt.Sprintf("- **状态**: `%s`\n", ov.Task.Status))
-	b.WriteString(fmt.Sprintf("- **分析目标**: %s\n", ov.Task.Goal))
-	b.WriteString(fmt.Sprintf("- **函数/符号覆盖率**: `%d / %d` (`%.1f%%`)\n",
-		ov.Coverage.AnalyzedFunctions, ov.Coverage.TotalFunctions, ov.Coverage.Percent))
-
-	if len(ov.Samples) > 0 {
-		b.WriteString("\n## 1. 样本信息\n\n")
-		for _, s := range ov.Samples {
-			b.WriteString(fmt.Sprintf("- **%s** (`%s %s/%dbit`, stripped=`%v`, entry=`%s`, size=`%d bytes`, sha256=`%s`)\n",
-				s.Name, s.Format, s.Arch, s.Bits, s.Stripped, s.EntryVA, s.SizeBytes, s.SHA256))
-		}
+func formatByteSize(n int64) string {
+	switch {
+	case n >= 1024*1024:
+		return fmt.Sprintf("%.2f MB", float64(n)/(1024*1024))
+	case n >= 1024:
+		return fmt.Sprintf("%.1f KB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%d B", n)
 	}
+}
 
-	b.WriteString("\n## 2. 核心分析结论 (Conclusions)\n\n")
+func buildReportMarkdown(ov db.GraphOverview, arts []reportArtifactItem, syms []db.Symbol, deliverables []DeliverableFile) string {
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("# ReBench 分析报告 · #%d %s\n\n", ov.Task.ID, ov.Task.Title))
+
+	// Section 1: TL;DR & Key Conclusions
+	b.WriteString("## 1. 执行摘要与核心结论 (TL;DR)\n\n")
+	b.WriteString(fmt.Sprintf("- **状态**: `%s` | **符号覆盖率**: `%d / %d` (`%.1f%%`)\n",
+		ov.Task.Status, ov.Coverage.AnalyzedFunctions, ov.Coverage.TotalFunctions, ov.Coverage.Percent))
+	b.WriteString(fmt.Sprintf("- **分析目标**: %s\n", ov.Task.Goal))
+	if len(ov.Samples) > 0 {
+		sampleParts := make([]string, 0, len(ov.Samples))
+		for _, s := range ov.Samples {
+			sampleParts = append(sampleParts, fmt.Sprintf("`%s` (%s %s/%dbit, %s)", s.Name, s.Format, s.Arch, s.Bits, formatByteSize(s.SizeBytes)))
+		}
+		b.WriteString("- **分析样本**: " + strings.Join(sampleParts, ", ") + "\n")
+	}
+	b.WriteString("\n")
+
 	if len(ov.Conclusions) == 0 {
-		b.WriteString("_暂未提交正式 Conclusion 节点，可参考下方关键事实或向 MainAgent 发起总结生成。_\n")
+		b.WriteString("> _暂未提交正式 Conclusion 节点，可参考下方交付产物与关键证据，或点击「生成 AI 总结报告」。_\n\n")
 	} else {
 		for _, c := range ov.Conclusions {
 			title, detail, ev := extractNodeSummaryField(c.Payload)
@@ -255,7 +296,7 @@ func buildReportMarkdown(ov db.GraphOverview, arts []reportArtifactItem, syms []
 			}
 			if ev != "" {
 				if strings.HasPrefix(ev, "{") || strings.HasPrefix(ev, "[") {
-					b.WriteString("证据锚点：\n\n```json\n" + ev + "\n```\n\n")
+					b.WriteString("<details><summary>查看证据锚点 (JSON)</summary>\n\n```json\n" + ev + "\n```\n\n</details>\n\n")
 				} else {
 					b.WriteString("> 证据锚点: " + ev + "\n\n")
 				}
@@ -263,42 +304,70 @@ func buildReportMarkdown(ov db.GraphOverview, arts []reportArtifactItem, syms []
 		}
 	}
 
-	if len(ov.RecentFacts) > 0 {
-		b.WriteString("## 3. 关键逆向事实与证据 (Facts)\n\n")
-		for _, f := range ov.RecentFacts {
-			if f.State == "origin" {
-				continue
-			}
-			title, detail, ev := extractNodeSummaryField(f.Payload)
-			b.WriteString(fmt.Sprintf("- **[#%d]** %s", f.ID, title))
-			if detail != "" && detail != title {
-				b.WriteString("\n  - " + strings.ReplaceAll(detail, "\n", "\n    "))
-			}
-			if ev != "" {
-				b.WriteString("\n  - 证据: " + strings.ReplaceAll(ev, "\n", " "))
-			}
-			b.WriteString("\n")
+	// Section 2: Deliverables
+	b.WriteString("## 2. 交付产物清单 (Deliverables)\n\n")
+	if len(deliverables) == 0 {
+		b.WriteString("_当前 `deliverables/` 目录暂无已发布产物。_\n\n")
+	} else {
+		b.WriteString("| 产物路径 | 大小 | 更新时间 | 下载 |\n| --- | --- | --- | --- |\n")
+		for _, d := range deliverables {
+			dlURL := fmt.Sprintf("/api/tasks/%d/deliverables/file?path=%s&scope=deliverables&download=1", ov.Task.ID, url.QueryEscape(d.Path))
+			b.WriteString(fmt.Sprintf("| `%s` | %s | `%s` | [下载](%s) |\n", d.Path, formatByteSize(d.Size), d.ModTime, dlURL))
 		}
+		b.WriteString(fmt.Sprintf("\n> 打包下载全部产物: `/api/tasks/%d/deliverables/zip`\n\n", ov.Task.ID))
+	}
+
+	// Section 3: Key Evidence & Verification Results
+	b.WriteString("## 3. 关键证据与验证结果\n\n")
+	factCount := 0
+	for _, f := range ov.RecentFacts {
+		if f.State == "origin" {
+			continue
+		}
+		factCount++
+		title, detail, ev := extractNodeSummaryField(f.Payload)
+		b.WriteString(fmt.Sprintf("- **[#%d]** %s", f.ID, title))
+		if detail != "" && detail != title {
+			oneLine := strings.TrimSpace(strings.ReplaceAll(detail, "\n", " "))
+			if len(oneLine) > 260 {
+				oneLine = oneLine[:260] + "..."
+			}
+			b.WriteString(" — " + oneLine)
+		}
+		if ev != "" {
+			oneEv := strings.TrimSpace(strings.ReplaceAll(ev, "\n", " "))
+			if len(oneEv) > 180 {
+				oneEv = oneEv[:180] + "..."
+			}
+			b.WriteString(fmt.Sprintf(" (`证据: %s`)", oneEv))
+		}
+		b.WriteString("\n")
+	}
+	if factCount == 0 && len(arts) == 0 && len(syms) == 0 {
+		b.WriteString("_暂无记录的关键证据或验证产物。_\n")
+	} else if factCount > 0 {
 		b.WriteString("\n")
 	}
 
 	if len(arts) > 0 {
-		b.WriteString("## 4. 代码还原与差分验证产物 (Build Artifacts)\n\n")
+		b.WriteString("### 编译与差分验证产物\n\n")
 		for _, a := range arts {
-			b.WriteString(fmt.Sprintf("### 产物 #%d (`%s`) — compile=`%v`, match=`%d/%d` (%s)\n\n",
+			b.WriteString(fmt.Sprintf("- **产物 #%d (`%s`)** — compile=`%v`, match=`%d/%d` (%s)\n",
 				a.ID, a.Lang, a.CompileOK, a.MatchPassed, a.MatchTotal, a.DiffSummary))
 			if a.SourceCode != "" {
-				b.WriteString("```" + a.Lang + "\n" + strings.TrimSpace(a.SourceCode) + "\n```\n\n")
+				b.WriteString(fmt.Sprintf("\n<details><summary>展开产物 #%d 还原源码 (%s)</summary>\n\n```%s\n%s\n```\n\n</details>\n\n",
+					a.ID, a.Lang, a.Lang, strings.TrimSpace(a.SourceCode)))
 			}
 		}
+		b.WriteString("\n")
 	}
 
 	if len(syms) > 0 {
-		b.WriteString("## 5. 关键函数与已恢复符号\n\n| 名称 | 类型 | VA | 状态 |\n| --- | --- | --- | --- |\n")
 		maxRows := len(syms)
-		if maxRows > 30 {
-			maxRows = 30
+		if maxRows > 60 {
+			maxRows = 60
 		}
+		b.WriteString(fmt.Sprintf("<details><summary>展开关键函数与已恢复符号表 (显示 %d / 共 %d 项)</summary>\n\n| 名称 | 类型 | VA | 状态 |\n| --- | --- | --- | --- |\n", maxRows, len(syms)))
 		for _, sym := range syms[:maxRows] {
 			state := "raw"
 			if sym.Analyzed {
@@ -306,6 +375,7 @@ func buildReportMarkdown(ov db.GraphOverview, arts []reportArtifactItem, syms []
 			}
 			b.WriteString(fmt.Sprintf("| `%s` | `%s` | `%s` | `%s` |\n", sym.Name, sym.Kind, sym.VAStart, state))
 		}
+		b.WriteString("\n</details>\n")
 	}
 
 	return b.String()

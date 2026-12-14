@@ -2,12 +2,14 @@
 
 import React, { useEffect, useState } from "react";
 import {
+  AlertTriangle,
   Brain,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Cpu,
   Loader2,
+  Square,
   Wrench,
   XCircle,
 } from "lucide-react";
@@ -20,7 +22,7 @@ export function applyStreamProgress(
   ev: StreamProgress,
 ): LiveChatSnapshot | null {
   const now = Date.now();
-  if (ev.kind === "done" || ev.kind === "error") {
+  if (ev.kind === "done" || ev.kind === "error" || ev.kind === "cancelled") {
     return null;
   }
   const base: LiveChatSnapshot = prev ?? {
@@ -44,8 +46,40 @@ export function applyStreamProgress(
         busy: true,
         turn: ev.turn || base.turn + 1,
         phase: "thinking",
+        retrying: false,
+        status_message: undefined,
         text: "",
         thinking: ev.turn && ev.turn > 1 && base.thinking ? `${base.thinking}\n` : base.thinking,
+        updated_at: now,
+      };
+    case "retry":
+      return {
+        ...base,
+        busy: true,
+        phase: "retrying",
+        retrying: true,
+        retry_attempt: ev.retry_attempt ?? (base.retry_attempt ? base.retry_attempt + 1 : 1),
+        status_message: ev.status_message || ev.summary || ev.text || "上游接口连接抖动，正在自动重试...",
+        updated_at: now,
+      };
+    case "status":
+      return {
+        ...base,
+        busy: true,
+        retrying: false,
+        status_message: ev.status_message || ev.summary || ev.text || base.status_message,
+        updated_at: now,
+      };
+    case "tool_progress":
+      return {
+        ...base,
+        busy: true,
+        phase: "tool",
+        retrying: false,
+        status_message:
+          ev.status_message ||
+          ev.summary ||
+          (ev.tool ? `正在构造工具参数: ${ev.tool}` : "正在构造工具参数..."),
         updated_at: now,
       };
     case "thinking_delta":
@@ -53,6 +87,8 @@ export function applyStreamProgress(
         ...base,
         busy: true,
         phase: "thinking",
+        retrying: false,
+        status_message: undefined,
         thinking: ((base.thinking ?? "") + (ev.text ?? "")).slice(-32768),
         updated_at: now,
       };
@@ -61,6 +97,8 @@ export function applyStreamProgress(
         ...base,
         busy: true,
         phase: "text",
+        retrying: false,
+        status_message: undefined,
         text: ((base.text ?? "") + (ev.text ?? "")).slice(-32768),
         updated_at: now,
       };
@@ -76,6 +114,8 @@ export function applyStreamProgress(
         ...base,
         busy: true,
         phase: "tool",
+        retrying: false,
+        status_message: undefined,
         tools,
         updated_at: now,
       };
@@ -111,6 +151,8 @@ export function applyStreamProgress(
         ...base,
         busy: true,
         phase: "thinking",
+        retrying: false,
+        status_message: undefined,
         tools,
         updated_at: now,
       };
@@ -192,7 +234,15 @@ function ToolStepItem({ step }: { step: LiveToolStep }) {
   );
 }
 
-export function LiveAgentTraceCard({ live }: { live: LiveChatSnapshot }) {
+export function LiveAgentTraceCard({
+  live,
+  onCancel,
+  cancelling = false,
+}: {
+  live: LiveChatSnapshot;
+  onCancel?: () => void;
+  cancelling?: boolean;
+}) {
   const [elapsedSec, setElapsedSec] = useState<number>(() =>
     Math.max(0, (Date.now() - (live.started_at || Date.now())) / 1000),
   );
@@ -209,29 +259,79 @@ export function LiveAgentTraceCard({ live }: { live: LiveChatSnapshot }) {
 
   const tools = live.tools ?? [];
   const runningTool = [...tools].reverse().find((t) => t.status === "running");
+  const isRetrying = Boolean(live.retrying || live.phase === "retrying");
 
-  const phaseLabel =
-    live.phase === "tool" && runningTool
+  const phaseLabel = isRetrying
+    ? `上游接口重连/重试中 (第 ${live.retry_attempt || 1} 次)`
+    : live.phase === "tool" && runningTool
       ? `正在调用工具: ${runningTool.tool}`
-      : live.phase === "text"
-        ? "正在生成回复..."
-        : "正在深度思考与规划...";
+      : live.phase === "tool" && live.status_message
+        ? live.status_message
+        : live.phase === "text"
+          ? "正在生成回复..."
+          : "正在深度思考与规划...";
 
   return (
-    <div className="rounded-xl border border-teal-500/45 bg-teal-50/40 dark:bg-teal-500/10 p-3 space-y-2.5 shadow-2xs">
+    <div
+      className={`rounded-xl border p-3 space-y-2.5 shadow-2xs ${
+        isRetrying
+          ? "border-amber-500/50 bg-amber-50/50 dark:bg-amber-500/10"
+          : "border-teal-500/45 bg-teal-50/40 dark:bg-teal-500/10"
+      }`}
+    >
       {/* Live Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
         <div className="flex items-center gap-2 min-w-0">
-          <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600 dark:text-teal-400 shrink-0" />
-          <span className="font-semibold text-teal-800 dark:text-teal-200 truncate">{phaseLabel}</span>
+          <Loader2
+            className={`h-3.5 w-3.5 animate-spin shrink-0 ${
+              isRetrying ? "text-amber-600 dark:text-amber-400" : "text-teal-600 dark:text-teal-400"
+            }`}
+          />
+          <span
+            className={`font-semibold truncate ${
+              isRetrying ? "text-amber-800 dark:text-amber-200" : "text-teal-800 dark:text-teal-200"
+            }`}
+          >
+            {phaseLabel}
+          </span>
           <span className="rounded border border-teal-500/30 bg-background/80 px-1.5 py-0.2 text-[10px] text-muted-foreground shrink-0">
             Turn #{live.turn || 1}
           </span>
         </div>
-        <span className="text-[10px] text-muted-foreground tabular-nums shrink-0">
-          {elapsedSec.toFixed(1)}s
-        </span>
+        <div className="flex items-center gap-2 shrink-0">
+          <span className="text-[10px] text-muted-foreground tabular-nums">{elapsedSec.toFixed(1)}s</span>
+          {onCancel && (
+            <button
+              type="button"
+              disabled={cancelling}
+              onClick={onCancel}
+              className="inline-flex items-center gap-1 rounded border border-rose-500/45 bg-rose-500/10 px-2 py-0.5 text-[10px] font-semibold text-rose-700 hover:bg-rose-500/20 dark:text-rose-300 disabled:opacity-50 cursor-pointer transition-colors"
+            >
+              <Square className="h-2.5 w-2.5 fill-current" />
+              {cancelling ? "停止中..." : "停止"}
+            </button>
+          )}
+        </div>
       </div>
+
+      {/* Retry Amber Banner */}
+      {isRetrying && (
+        <div className="flex items-start gap-2 rounded-md border border-amber-500/45 bg-amber-100/70 dark:bg-amber-500/15 px-2.5 py-1.5 font-mono text-[11px] text-amber-900 dark:text-amber-200">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+          <div className="min-w-0 break-words">
+            上游接口重连/重试中 (第 {live.retry_attempt || 1} 次)
+            {live.status_message ? `: ${live.status_message}` : "，请稍候..."}
+          </div>
+        </div>
+      )}
+
+      {/* Non-retry Status / Large Tool Arguments Progress */}
+      {!isRetrying && live.status_message && (
+        <div className="flex items-center gap-1.5 rounded-md border border-teal-500/30 bg-background/75 px-2.5 py-1 font-mono text-[11px] text-teal-800 dark:text-teal-200">
+          <Loader2 className="h-3 w-3 animate-spin shrink-0 text-teal-600 dark:text-teal-400" />
+          <span className="truncate">{live.status_message}</span>
+        </div>
+      )}
 
       {/* Streaming Thinking */}
       {live.thinking && (

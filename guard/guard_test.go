@@ -375,3 +375,104 @@ func TestPermissionModesFullAutoBalancedStrict(t *testing.T) {
 		t.Fatalf("strict: expected explicit DB allow rule to allow echo safe, got %+v", d)
 	}
 }
+
+func TestCrossWorkerReadDeliverablesWriteAndWaitDuration(t *testing.T) {
+	taskDir := t.TempDir()
+	runDir := filepath.Join(taskDir, "i1")
+	samplesDir := filepath.Join(taskDir, "samples")
+
+	ic := NewInterceptor(nil, nil)
+	ic.SetSamplesDir(samplesDir)
+
+	allowCases := []struct {
+		tool  string
+		input string
+	}{
+		// Cross-worker & shared taskDir reads
+		{"Read", `{"path":"../i2/solver.py"}`},
+		{"Read", `{"path":"../workspace/unpacked/archive/run.sh"}`},
+		{"Read", `{"path":"../shared/findings.json"}`},
+		{"Read", `{"path":"../deliverables/report.md"}`},
+		{"Bash", `{"command":"cat ../i2/solver.py"}`},
+		{"Bash", `{"command":"ls ../workspace/unpacked/archive"}`},
+		{"Bash", `{"command":"head -n 20 ../shared/notes.md"}`},
+		// Deliverables & shared writes
+		{"Write", `{"path":"../deliverables/report.md","content":"# Report"}`},
+		{"Edit", `{"path":"../shared/notes.md","old_string":"a","new_string":"b"}`},
+		{"Bash", `{"command":"echo done > ../deliverables/summary.txt"}`},
+		{"Bash", `{"command":"echo shared > ../shared/out.txt"}`},
+	}
+
+	for _, tc := range allowCases {
+		dec := ic.Evaluate(tc.tool, json.RawMessage(tc.input), runDir)
+		if dec.Action != "allow" {
+			t.Fatalf("expected allow for tool=%s input=%s, got %+v", tc.tool, tc.input, dec)
+		}
+	}
+
+	denyCases := []struct {
+		tool  string
+		input string
+	}{
+		// Strictly deny writes to samples/ and workspace/unpacked/
+		{"Write", `{"path":"../samples/evil.bin","content":"x"}`},
+		{"Write", `{"path":"../workspace/unpacked/archive/run.sh","content":"x"}`},
+		{"Edit", `{"path":"../workspace/unpacked/archive/run.sh","old_string":"a","new_string":"b"}`},
+		{"Bash", `{"command":"echo bad > ../workspace/unpacked/archive/run.sh"}`},
+		{"Bash", `{"command":"rm ../samples/target.bin"}`},
+		{"Bash", `{"command":"rm ../workspace/unpacked/archive/run.sh"}`},
+		// Strictly deny writes to sibling worker dirs
+		{"Write", `{"path":"../i2/hijack.py","content":"x"}`},
+		{"Bash", `{"command":"echo x > ../i2/hijack.py"}`},
+		// Strictly deny escaping outside taskDir
+		{"Read", `{"path":"../../outside.txt"}`},
+		{"Bash", `{"command":"cat ../../outside.txt"}`},
+	}
+
+	for _, tc := range denyCases {
+		dec := ic.Evaluate(tc.tool, json.RawMessage(tc.input), runDir)
+		if dec.Action != "deny" {
+			t.Fatalf("expected deny for tool=%s input=%s, got %+v", tc.tool, tc.input, dec)
+		}
+	}
+
+	// Verify HookResult.WaitDuration is measured on approved and denied ask calls.
+	store := newMemoryInterceptStore(nil)
+	notifyCh := make(chan int64, 2)
+	icAsk := NewInterceptor(store, PendingNotifyFunc(func(_ context.Context, _ int64, _ *int64, _ string, pendingID int64, _ string, _ json.RawMessage, _ Decision) {
+		notifyCh <- pendingID
+	}))
+	icAsk.SetAskTimeout(5 * time.Second)
+	g := NewWithInterceptor(icAsk)
+
+	askEv := HookEvent{
+		TaskID:   11,
+		Worker:   "w1",
+		RunDir:   runDir,
+		ToolName: "Bash",
+		Input:    json.RawMessage(`{"command":"pip install capstone"}`),
+	}
+
+	resCh := make(chan HookResult, 1)
+	go func() { resCh <- g.PreToolUse(context.Background(), askEv) }()
+	pid1 := <-notifyCh
+	time.Sleep(25 * time.Millisecond)
+	if err := icAsk.Decide(context.Background(), pid1, true, "op"); err != nil {
+		t.Fatalf("Decide approve failed: %v", err)
+	}
+	hrApprove := <-resCh
+	if hrApprove.Decision != "" || hrApprove.WaitDuration < 15*time.Millisecond {
+		t.Fatalf("expected allow with WaitDuration >= 15ms, got %+v", hrApprove)
+	}
+
+	go func() { resCh <- g.PreToolUse(context.Background(), askEv) }()
+	pid2 := <-notifyCh
+	time.Sleep(25 * time.Millisecond)
+	if err := icAsk.Decide(context.Background(), pid2, false, "op"); err != nil {
+		t.Fatalf("Decide deny failed: %v", err)
+	}
+	hrDeny := <-resCh
+	if hrDeny.Decision != "block" || hrDeny.WaitDuration < 15*time.Millisecond {
+		t.Fatalf("expected block with WaitDuration >= 15ms, got %+v", hrDeny)
+	}
+}

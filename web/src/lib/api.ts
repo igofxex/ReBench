@@ -8,6 +8,7 @@ import type {
   CoverageStats,
   DBInspectReport,
   DBMigrateReport,
+  DeliverableFile,
   DepsReport,
   EnvInfo,
   GraphOverview,
@@ -22,6 +23,7 @@ import type {
   Sample,
   SymbolItem,
   Task,
+  TaskDeliverablesResponse,
   TestClaudeCodeResult,
   TestLLMProfileResult,
   TokenUsageStats,
@@ -83,10 +85,18 @@ export interface CreateTaskPayload {
   constraints?: string;
   auto_start?: boolean;
   sampleFile?: File | null;
+  sampleFiles?: File[];
 }
 
-export async function createTask(payload: CreateTaskPayload): Promise<{ task: Task; sample?: Sample }> {
-  if (payload.sampleFile) {
+export async function createTask(payload: CreateTaskPayload): Promise<{ task: Task; sample?: Sample; samples?: Sample[] }> {
+  const files: File[] =
+    payload.sampleFiles && payload.sampleFiles.length > 0
+      ? payload.sampleFiles
+      : payload.sampleFile
+        ? [payload.sampleFile]
+        : [];
+
+  if (files.length > 0) {
     const form = new FormData();
     form.set("title", payload.title);
     form.set("goal", payload.goal);
@@ -94,9 +104,11 @@ export async function createTask(payload: CreateTaskPayload): Promise<{ task: Ta
       form.set("constraints", payload.constraints.trim());
     }
     form.set("auto_start", payload.auto_start === false ? "false" : "true");
-    form.set("sample", payload.sampleFile);
+    for (const file of files) {
+      form.append("samples", file);
+    }
 
-    const res = await requestJson<{ task: Task; sample?: Sample }>("/api/tasks", {
+    const res = await requestJson<{ task: Task; sample?: Sample; samples?: Sample[] }>("/api/tasks", {
       method: "POST",
       body: form,
     });
@@ -104,7 +116,7 @@ export async function createTask(payload: CreateTaskPayload): Promise<{ task: Ta
     return res;
   }
 
-  const res = await requestJson<{ task: Task; sample?: Sample }>("/api/tasks", {
+  const res = await requestJson<{ task: Task; sample?: Sample; samples?: Sample[] }>("/api/tasks", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -116,6 +128,71 @@ export async function createTask(payload: CreateTaskPayload): Promise<{ task: Ta
   });
   invalidateCache("dash_tasks");
   return res;
+}
+
+export async function uploadTaskSamples(
+  taskId: number | string,
+  files: File[],
+): Promise<{ samples: Sample[]; count: number }> {
+  const form = new FormData();
+  for (const file of files) {
+    form.append("samples", file);
+  }
+  const res = await requestJson<{ samples: Sample[] | null; count?: number }>(`/api/tasks/${taskId}/samples`, {
+    method: "POST",
+    body: form,
+  });
+  invalidateCache(`wb_${taskId}_graph`);
+  invalidateCache(`wb_${taskId}_task`);
+  const samples = res.samples ?? [];
+  return { samples, count: res.count ?? samples.length };
+}
+
+export async function listTaskDeliverables(taskId: number | string): Promise<TaskDeliverablesResponse> {
+  const data = await requestJson<{
+    deliverables?: DeliverableFile[] | null;
+    shared?: DeliverableFile[] | null;
+    unpacked?: DeliverableFile[] | null;
+    dir?: string;
+  }>(`/api/tasks/${taskId}/deliverables`);
+  return {
+    deliverables: data.deliverables ?? [],
+    shared: data.shared ?? [],
+    unpacked: data.unpacked ?? [],
+    dir: data.dir,
+  };
+}
+
+export function getDeliverableFileUrl(
+  taskId: number | string,
+  path: string,
+  scope: "deliverables" | "shared" | "unpacked" = "deliverables",
+  download = false,
+): string {
+  const params = new URLSearchParams({
+    path,
+    scope,
+    download: download ? "1" : "0",
+  });
+  return `/api/tasks/${taskId}/deliverables/file?${params.toString()}`;
+}
+
+export async function fetchDeliverableText(
+  taskId: number | string,
+  path: string,
+  scope: "deliverables" | "shared" | "unpacked" = "deliverables",
+): Promise<string> {
+  const url = getDeliverableFileUrl(taskId, path, scope, false);
+  const res = await fetch(url, { cache: "no-store" });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new ApiError(text || `HTTP ${res.status} ${res.statusText}`, res.status);
+  }
+  return text;
+}
+
+export function getDeliverablesZipUrl(taskId: number | string): string {
+  return `/api/tasks/${taskId}/deliverables/zip`;
 }
 
 export async function getTask(taskId: number | string): Promise<Task> {
@@ -450,6 +527,36 @@ export async function sendClaudeCodeChat(
     body: JSON.stringify({
       task_id: taskId ? Number(taskId) : 0,
       message,
+    }),
+  });
+}
+
+export async function sendClaudeCodeChatAsync(
+  message: string,
+  taskId?: number | string,
+): Promise<{ accepted?: boolean; busy?: boolean; messages?: CommanderMessage[]; reply?: string }> {
+  return requestJson<{ accepted?: boolean; busy?: boolean; messages?: CommanderMessage[]; reply?: string }>(
+    "/api/claude-code/chat",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        task_id: taskId ? Number(taskId) : 0,
+        message,
+        async: true,
+      }),
+    },
+  );
+}
+
+export async function cancelClaudeCodeChat(
+  taskId?: number | string,
+): Promise<{ ok: boolean; cancelled: boolean }> {
+  return requestJson<{ ok: boolean; cancelled: boolean }>("/api/claude-code/cancel", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      task_id: taskId ? Number(taskId) : 0,
     }),
   });
 }

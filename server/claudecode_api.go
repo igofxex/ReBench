@@ -163,6 +163,7 @@ func (s *Server) handleClaudeCodeChat(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		TaskID  int64  `json:"task_id"`
 		Message string `json:"message"`
+		Async   bool   `json:"async"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
@@ -175,6 +176,23 @@ func (s *Server) handleClaudeCodeChat(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.engine == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine not initialized")
+		return
+	}
+	if body.Async {
+		msgs, err := s.engine.StartClaudeCodeAsync(r.Context(), body.TaskID, msg)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "task not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"accepted": true,
+			"busy":     true,
+			"messages": msgs,
+		})
 		return
 	}
 	reply, err := s.engine.ChatClaudeCode(r.Context(), body.TaskID, msg)
@@ -199,5 +217,26 @@ func (s *Server) handleClaudeCodeChat(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"reply":    reply,
 		"messages": msgs,
+	})
+}
+
+func (s *Server) handleClaudeCodeCancel(w http.ResponseWriter, r *http.Request) {
+	if s.engine == nil {
+		writeError(w, http.StatusServiceUnavailable, "engine not initialized")
+		return
+	}
+	_, tid := parseOptionalTaskID(r)
+	if r.Body != nil {
+		var body struct {
+			TaskID int64 `json:"task_id"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err == nil && body.TaskID > 0 {
+			tid = body.TaskID
+		}
+	}
+	cancelled := s.engine.CancelClaudeCode(tid)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"cancelled": cancelled,
 	})
 }

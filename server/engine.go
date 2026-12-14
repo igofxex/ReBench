@@ -123,6 +123,57 @@ type Engine struct {
 
 	ccBusyMu sync.Mutex
 	ccBusy   map[int64]int
+
+	ccCancelMu  sync.Mutex
+	ccCancels   map[int64]context.CancelFunc
+	ccCancelGen map[int64]uint64
+	ccGenSeq    atomic.Uint64
+}
+
+func (e *Engine) registerCCCancel(taskID int64, cancel context.CancelFunc) uint64 {
+	gen := e.ccGenSeq.Add(1)
+	e.ccCancelMu.Lock()
+	if e.ccCancels == nil {
+		e.ccCancels = make(map[int64]context.CancelFunc)
+	}
+	if e.ccCancelGen == nil {
+		e.ccCancelGen = make(map[int64]uint64)
+	}
+	e.ccCancels[taskID] = cancel
+	e.ccCancelGen[taskID] = gen
+	e.ccCancelMu.Unlock()
+	return gen
+}
+
+func (e *Engine) clearCCCancel(taskID int64, gen uint64) {
+	e.ccCancelMu.Lock()
+	if e.ccCancelGen != nil && e.ccCancelGen[taskID] == gen {
+		delete(e.ccCancels, taskID)
+		delete(e.ccCancelGen, taskID)
+	}
+	e.ccCancelMu.Unlock()
+}
+
+// CancelClaudeCode cancels the active Claude Code chat turn for taskID (0 = global).
+func (e *Engine) CancelClaudeCode(taskID int64) bool {
+	e.ccCancelMu.Lock()
+	cancel := e.ccCancels[taskID]
+	delete(e.ccCancels, taskID)
+	delete(e.ccCancelGen, taskID)
+	e.ccCancelMu.Unlock()
+	if cancel == nil {
+		return false
+	}
+	cancel()
+	if e.Broadcaster != nil {
+		e.Broadcaster.PublishStream(taskID, agent.StreamProgress{
+			TaskID:  taskID,
+			Worker:  "claudecode",
+			Kind:    "cancelled",
+			Summary: "已手动停止执行",
+		})
+	}
+	return true
 }
 
 func (e *Engine) addCCBusy(taskID int64, delta int) {
@@ -183,6 +234,8 @@ func NewEngine(
 		tasks:       make(map[int64]*taskRuntime),
 		works:       make(map[int64]*workHandle),
 		steerBox:    make(map[int64][]string),
+		ccCancels:   make(map[int64]context.CancelFunc),
+		ccCancelGen: make(map[int64]uint64),
 	}
 }
 
@@ -234,9 +287,8 @@ func (e *Engine) StartTask(ctx context.Context, taskID int64) error {
 	}
 
 	taskDir := e.taskDir(taskID)
-	samplesDir := filepath.Join(taskDir, "samples")
-	if err := os.MkdirAll(samplesDir, 0o755); err != nil {
-		return fmt.Errorf("create task samples dir: %w", err)
+	if err := ensureTaskDirs(taskDir); err != nil {
+		return fmt.Errorf("create task directories: %w", err)
 	}
 	if task.WorkDir != taskDir {
 		_ = e.DB.SetTaskWorkDir(ctx, taskID, taskDir)
@@ -489,12 +541,37 @@ func (e *Engine) Chat(ctx context.Context, taskID int64, message string) (string
 // ChatClaudeCode runs an interactive turn with the built-in Claude Code Commander Super-Agent.
 // taskID == 0 operates in global cross-task mode; taskID > 0 binds to that task and streams to its timeline.
 func (e *Engine) ChatClaudeCode(ctx context.Context, taskID int64, message string) (string, error) {
+	runFn, _, err := e.prepareClaudeCodeTurn(ctx, taskID, message)
+	if err != nil {
+		return "", err
+	}
+	return runFn()
+}
+
+// StartClaudeCodeAsync validates the task, persists the user message, marks Claude Code busy,
+// launches the agent turn in a background goroutine, and immediately returns the updated messages.
+func (e *Engine) StartClaudeCodeAsync(ctx context.Context, taskID int64, message string) ([]db.CommanderMessage, error) {
+	runFn, taskPtr, err := e.prepareClaudeCodeTurn(ctx, taskID, message)
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		_, _ = runFn()
+	}()
+	msgs, err := e.DB.ListCommanderMessages(ctx, taskPtr, 120)
+	if err != nil {
+		return []db.CommanderMessage{}, nil
+	}
+	return msgs, nil
+}
+
+func (e *Engine) prepareClaudeCodeTurn(ctx context.Context, taskID int64, message string) (func() (string, error), *int64, error) {
 	var task *db.Task
 	var taskPtr *int64
 	if taskID > 0 {
 		loaded, err := e.DB.GetTask(ctx, taskID)
 		if err != nil {
-			return "", err
+			return nil, nil, err
 		}
 		task = loaded
 		tid := taskID
@@ -504,7 +581,7 @@ func (e *Engine) ChatClaudeCode(ctx context.Context, taskID int64, message strin
 	// Load prior turns BEFORE appending the current user message so RunLoop builds clean history + UserPrompt.
 	priorMsgs, err := e.DB.ListCommanderMessages(ctx, taskPtr, 24)
 	if err != nil {
-		return "", err
+		return nil, nil, err
 	}
 	history := make([]agent.Message, 0, len(priorMsgs))
 	for _, m := range priorMsgs {
@@ -522,12 +599,12 @@ func (e *Engine) ChatClaudeCode(ctx context.Context, taskID int64, message strin
 	}
 
 	if _, err := e.DB.AppendCommanderMessage(ctx, taskPtr, "user", "claudecode", message, nil); err != nil {
-		return "", err
+		return nil, nil, err
 	}
 
 	// Detach from HTTP request cancellation so page switching or transient network drops never kill an active reply.
 	chatCtx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
-	defer cancel()
+	cancelGen := e.registerCCCancel(taskID, cancel)
 
 	if taskID > 0 {
 		e.EmitActivity(chatCtx, db.Activity{
@@ -541,69 +618,81 @@ func (e *Engine) ChatClaudeCode(ctx context.Context, taskID int64, message strin
 	}
 
 	e.addCCBusy(taskID, 1)
-	defer e.addCCBusy(taskID, -1)
-
 	if e.Broadcaster != nil {
 		e.Broadcaster.StartLiveChat(taskID, "claudecode")
 	}
 
-	cfg := e.configForTask(task)
-	cfg.Provider = agent.NewClaudeCodeProvider(e.DB, e.Cfg.Provider)
-	cc := agent.NewClaudeCodeAgent(cfg, e.callbacksForTask(taskID))
-	emit := func(a db.Activity) {
-		if taskID <= 0 {
-			return
-		}
-		a.TaskID = taskID
-		if a.Worker == "" {
-			a.Worker = "claudecode"
-		}
-		e.EmitActivity(chatCtx, a)
-	}
+	runFn := func() (string, error) {
+		defer cancel()
+		defer e.clearCCCancel(taskID, cancelGen)
+		defer e.addCCBusy(taskID, -1)
 
-	reply, runErr := cc.Chat(chatCtx, taskID, history, message, emit)
-
-	var traceMeta json.RawMessage
-	if e.Broadcaster != nil {
-		if snap := e.Broadcaster.FinishLiveChat(taskID, "claudecode"); snap != nil {
-			if b, mErr := json.Marshal(map[string]any{
-				"turns":      snap.Turn,
-				"thinking":   snap.Thinking,
-				"tools":      snap.Tools,
-				"elapsed_ms": snap.UpdatedAt - snap.StartedAt,
-			}); mErr == nil {
-				traceMeta = b
+		cfg := e.configForTask(task)
+		cfg.Provider = agent.NewClaudeCodeProvider(e.DB, e.Cfg.Provider)
+		cc := agent.NewClaudeCodeAgent(cfg, e.callbacksForTask(taskID))
+		emit := func(a db.Activity) {
+			if taskID <= 0 {
+				return
 			}
+			a.TaskID = taskID
+			if a.Worker == "" {
+				a.Worker = "claudecode"
+			}
+			e.EmitActivity(chatCtx, a)
 		}
-		e.Broadcaster.PublishStream(taskID, agent.StreamProgress{
-			TaskID: taskID,
-			Worker: "claudecode",
-			Kind:   "done",
-		})
+
+		reply, runErr := cc.Chat(chatCtx, taskID, history, message, emit)
+
+		var traceMeta json.RawMessage
+		if e.Broadcaster != nil {
+			if snap := e.Broadcaster.FinishLiveChat(taskID, "claudecode"); snap != nil {
+				if b, mErr := json.Marshal(map[string]any{
+					"turns":      snap.Turn,
+					"thinking":   snap.Thinking,
+					"tools":      snap.Tools,
+					"elapsed_ms": snap.UpdatedAt - snap.StartedAt,
+				}); mErr == nil {
+					traceMeta = b
+				}
+			}
+			e.Broadcaster.PublishStream(taskID, agent.StreamProgress{
+				TaskID: taskID,
+				Worker: "claudecode",
+				Kind:   "done",
+			})
+		}
+
+		finalReply := strings.TrimSpace(reply)
+		if runErr != nil {
+			if errors.Is(runErr, context.Canceled) {
+				if finalReply != "" {
+					finalReply += "\n\n> ⏹️ 已手动停止执行。"
+				} else {
+					finalReply = "⏹️ 已手动停止执行。"
+				}
+			} else if finalReply != "" {
+				finalReply += "\n\n> ⚠️ 执行提前结束：" + runErr.Error()
+			} else {
+				finalReply = "⚠️ Claude Code 执行失败：" + runErr.Error()
+			}
+			if _, pErr := e.DB.AppendCommanderMessage(context.Background(), taskPtr, "assistant", "claudecode", finalReply, traceMeta); pErr != nil {
+				log.Printf("[claudecode] failed to persist error notice (task=%d): %v", taskID, pErr)
+			}
+			return finalReply, runErr
+		}
+		if finalReply == "" {
+			finalReply = "（已完成指令处理，请查看上方工具执行轨迹或工作台状态更新。）"
+		}
+		if _, err := e.DB.AppendCommanderMessage(context.Background(), taskPtr, "assistant", "claudecode", finalReply, traceMeta); err != nil {
+			log.Printf("[claudecode] failed to persist assistant reply (task=%d): %v", taskID, err)
+		}
+		if taskID > 0 {
+			e.NotifyPlanner(taskID)
+		}
+		return finalReply, nil
 	}
 
-	finalReply := strings.TrimSpace(reply)
-	if runErr != nil {
-		if finalReply != "" {
-			finalReply += "\n\n> ⚠️ 执行提前结束：" + runErr.Error()
-		} else {
-			finalReply = "⚠️ Claude Code 执行失败：" + runErr.Error()
-		}
-		if _, pErr := e.DB.AppendCommanderMessage(context.Background(), taskPtr, "assistant", "claudecode", finalReply, traceMeta); pErr != nil {
-			log.Printf("[claudecode] failed to persist error notice (task=%d): %v", taskID, pErr)
-		}
-		return finalReply, runErr
-	}
-	if finalReply == "" {
-		finalReply = "（已完成指令处理，请查看上方工具执行轨迹或工作台状态更新。）"
-	}
-	if _, err := e.DB.AppendCommanderMessage(context.Background(), taskPtr, "assistant", "claudecode", finalReply, traceMeta); err != nil {
-		log.Printf("[claudecode] failed to persist assistant reply (task=%d): %v", taskID, err)
-	}
-	if taskID > 0 {
-		e.NotifyPlanner(taskID)
-	}
-	return finalReply, nil
+	return runFn, taskPtr, nil
 }
 
 // CreateDispatchedTask creates and optionally starts a standalone ReBench task on behalf of an agent.
@@ -640,7 +729,7 @@ func (e *Engine) CreateDispatchedTask(ctx context.Context, spec agent.NewTaskSpe
 	}
 	taskDir := filepath.Join(baseWorkDir, "tasks", strconv.FormatInt(task.ID, 10))
 	samplesDir := filepath.Join(taskDir, "samples")
-	if err := os.MkdirAll(samplesDir, 0o755); err != nil {
+	if err := ensureTaskDirs(taskDir); err != nil {
 		return 0, fmt.Errorf("create task directories: %w", err)
 	}
 	if err := e.DB.SetTaskWorkDir(ctx, task.ID, taskDir); err != nil {
@@ -812,17 +901,14 @@ func (e *Engine) configForTask(task *db.Task) agent.AgentConfig {
 		st, err := e.DB.GetAppSettings(ctx)
 		cancel()
 		if err == nil {
-			if st.UnlimitedTurns {
+			if st.UnlimitedTurns && cfg.MaxTurns <= 0 {
 				cfg.UnlimitedTurns = true
 				cfg.MaxTurns = 0
-			} else if st.MaxTurns > cfg.MaxTurns {
+			} else if cfg.MaxTurns <= 0 && st.MaxTurns > 0 {
 				cfg.MaxTurns = st.MaxTurns
 			}
-			if st.RunTimeoutSec > 0 {
-				stDur := time.Duration(st.RunTimeoutSec) * time.Second
-				if stDur > cfg.RunTimeout {
-					cfg.RunTimeout = stDur
-				}
+			if cfg.RunTimeout <= 0 && st.RunTimeoutSec > 0 {
+				cfg.RunTimeout = time.Duration(st.RunTimeoutSec) * time.Second
 			}
 		}
 	}
@@ -1066,8 +1152,10 @@ func (e *Engine) runClaimedIntent(rt *taskRuntime, task *db.Task, workerName str
 func resolveIntentOutcome(reason string, execErr error) (state string, blockedReason string) {
 	norm := strings.ToLower(strings.TrimSpace(reason))
 	switch norm {
-	case "exhausted", "max_turns", "timeout":
+	case "exhausted", "max_turns", "timeout", "token_budget":
 		return "exhausted", ""
+	case "stalled":
+		return "blocked", "stalled after repeated tool errors"
 	case "stopped", "killed", "cancelled", "canceled":
 		return "stopped", ""
 	case "blocked":
