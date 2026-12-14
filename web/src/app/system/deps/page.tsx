@@ -10,12 +10,13 @@ import {
   Hammer,
   Loader2,
   RefreshCw,
+  Sparkles,
   Terminal,
   XCircle,
 } from "lucide-react";
-import { getSystemDeps, repairSystemDep } from "@/lib/api";
+import { getSystemDeps, repairAllSystemDeps, repairSystemDep } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
-import type { DepsReport, RepairDepResult } from "@/lib/types";
+import type { AutoCompleteDepsReport, DepsReport, RepairDepResult } from "@/lib/types";
 import { useAppStatus } from "@/components/app-shell";
 
 export default function SystemDepsPage() {
@@ -26,7 +27,9 @@ export default function SystemDepsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [repairingId, setRepairingId] = useState<string | null>(null);
+  const [repairingAll, setRepairingAll] = useState(false);
   const [repairLog, setRepairLog] = useState<{ id: string; res: RepairDepResult } | null>(null);
+  const [autoReport, setAutoReport] = useState<AutoCompleteDepsReport | null>(null);
 
   const loadDeps = useCallback(async () => {
     setLoading(true);
@@ -67,6 +70,30 @@ export default function SystemDepsPage() {
     }
   };
 
+  const handleRepairAll = async () => {
+    setRepairingAll(true);
+    setError(null);
+    setAutoReport(null);
+    try {
+      const res = await repairAllSystemDeps(true);
+      setAutoReport(res);
+      if (res.report) {
+        setReport(res.report);
+      } else {
+        await loadDeps();
+      }
+      await refreshStatus();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Auto-completion failed");
+    } finally {
+      setRepairingAll(false);
+    }
+  };
+
+  const hasRepairableMissing = Boolean(
+    report?.items.some((it) => !it.ok && it.repairable && it.id !== "mcp"),
+  );
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -74,19 +101,48 @@ export default function SystemDepsPage() {
           <h1 className="text-xl font-semibold tracking-tight">{t("deps.title")}</h1>
           <p className="mt-0.5 text-xs text-muted-foreground">{t("deps.desc")}</p>
         </div>
-        <button
-          type="button"
-          disabled={loading}
-          onClick={() => {
-            void loadDeps();
-            void refreshStatus();
-          }}
-          className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-3 py-1.5 text-xs font-medium hover:bg-accent disabled:opacity-50 transition-colors cursor-pointer"
-        >
-          {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-          {t("common.refresh")}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={loading || repairingAll || repairingId !== null}
+            onClick={() => void handleRepairAll()}
+            className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3.5 py-1.5 text-xs font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50 transition-opacity cursor-pointer"
+          >
+            {repairingAll ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+            {repairingAll ? t("deps.repairAllRunning") : t("deps.repairAllBtn")}
+          </button>
+          <button
+            type="button"
+            disabled={loading || repairingAll}
+            onClick={() => {
+              void loadDeps();
+              void refreshStatus();
+            }}
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-3 py-1.5 text-xs font-medium hover:bg-accent disabled:opacity-50 transition-colors cursor-pointer"
+          >
+            {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+            {t("common.refresh")}
+          </button>
+        </div>
       </div>
+
+      {hasRepairableMissing && !repairingAll && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs">
+          <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
+            <span>{t("deps.repairAllHint")}</span>
+          </div>
+          <button
+            type="button"
+            disabled={repairingId !== null}
+            onClick={() => void handleRepairAll()}
+            className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50 cursor-pointer shrink-0"
+          >
+            <Hammer className="h-3.5 w-3.5" />
+            {t("deps.repairAllBtn")}
+          </button>
+        </div>
+      )}
 
       {/* Summary Banner */}
       {report && (
@@ -135,6 +191,65 @@ export default function SystemDepsPage() {
         <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 font-mono text-xs text-rose-700 dark:text-rose-300">
           {error}
         </div>
+      )}
+
+      {autoReport && (
+        <section
+          className={`rounded-xl border p-4 space-y-3 ${
+            autoReport.reboot_required
+              ? "border-amber-500/40 bg-amber-500/5"
+              : autoReport.ok
+                ? "border-emerald-500/40 bg-emerald-500/5"
+                : "border-rose-500/40 bg-rose-500/5"
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-mono font-semibold">
+              {t("deps.repairAllBtn")} —{" "}
+              {autoReport.reboot_required ? "REBOOT REQUIRED" : autoReport.ok ? "COMPLETE" : "PARTIAL / ERROR"}
+            </span>
+            <button
+              type="button"
+              onClick={() => setAutoReport(null)}
+              className="text-muted-foreground hover:text-foreground cursor-pointer"
+            >
+              {t("common.close")}
+            </button>
+          </div>
+          {autoReport.reboot_required && (
+            <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
+              {t("deps.rebootNeeded")}
+            </div>
+          )}
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            {autoReport.steps.map((st) => (
+              <div key={st.id} className="rounded-md border border-border bg-card px-3 py-2 text-xs space-y-0.5">
+                <div className="flex items-center justify-between gap-2 font-mono">
+                  <span className="font-semibold text-foreground">{st.name}</span>
+                  <span
+                    className={`rounded border px-1.5 py-0.5 text-[10px] uppercase ${
+                      st.status === "ok" || st.status === "installed"
+                        ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                        : st.status === "skipped"
+                          ? "border-border bg-muted text-muted-foreground"
+                          : st.status === "reboot_required"
+                            ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                            : "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                    }`}
+                  >
+                    {st.status}
+                  </span>
+                </div>
+                <div className="font-mono text-[11px] text-muted-foreground break-all">{st.detail}</div>
+              </div>
+            ))}
+          </div>
+          {autoReport.output && (
+            <pre className="max-h-56 overflow-auto rounded-md border border-border bg-slate-900 p-3 font-mono text-[11px] text-teal-200 whitespace-pre-wrap break-all">
+              {autoReport.output}
+            </pre>
+          )}
+        </section>
       )}
 
       {/* Repair Live Output Panel */}

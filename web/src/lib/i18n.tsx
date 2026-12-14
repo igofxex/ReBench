@@ -390,7 +390,11 @@ const zhDict = {
   "deps.missingBadge": "异常 / 缺失",
   "deps.repairBtn": "一键修复 / 安装",
   "deps.repairing": "修复中...",
+  "deps.repairAllBtn": "一键补全缺失依赖 (IDA 除外)",
+  "deps.repairAllRunning": "正在自动补全依赖（含 WSL2）...",
+  "deps.repairAllHint": "自动检测并补全 WSL2 环境（如缺失）、build-essential / gdb / binutils / file / python3 及沙箱镜像（IDA Pro / x64dbg 除外）。",
   "deps.repairOutput": "修复执行日志",
+  "deps.rebootNeeded": "已启用 WSL2 Windows 功能，请先重启系统后再点击“一键补全缺失依赖”继续安装 Linux 工具链。",
   "deps.goToLlm": "去配置 LLM",
   "deps.goToMcp": "去管理 MCP",
 
@@ -879,7 +883,11 @@ const enDict: Record<TranslationKey, string> = {
   "deps.missingBadge": "Missing / Error",
   "deps.repairBtn": "Repair / Install",
   "deps.repairing": "Repairing...",
+  "deps.repairAllBtn": "Auto-Complete Missing (Excl. IDA)",
+  "deps.repairAllRunning": "Provisioning WSL2 & dependencies...",
+  "deps.repairAllHint": "Automatically provisions WSL2 (if missing), build-essential, gdb, binutils, file, python3, and Docker sandbox image (excluding IDA Pro / x64dbg).",
   "deps.repairOutput": "Repair Command Output",
+  "deps.rebootNeeded": "WSL2 Windows features were enabled. Please reboot Windows and re-run Auto-Complete to install the Linux toolchain.",
   "deps.goToLlm": "Configure LLM",
   "deps.goToMcp": "Manage MCP",
 

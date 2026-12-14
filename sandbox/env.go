@@ -59,6 +59,7 @@ var (
 
 // InvalidateEnvCache clears the cached environment probe so the next InspectEnvCached re-probes.
 func InvalidateEnvCache() {
+	InvalidateWSLCache()
 	envCacheMu.Lock()
 	envCacheReport = nil
 	envCacheAt = time.Time{}

@@ -2,6 +2,7 @@ import { invalidateCache } from "./cache";
 import type {
   Activity,
   AppSettings,
+  AutoCompleteDepsReport,
   BuildArtifact,
   ClaudeCodeStatus,
   CommanderMessage,
@@ -483,6 +484,19 @@ export async function repairSystemDep(id: string): Promise<RepairDepResult> {
   });
   invalidateCache("env");
   invalidateCache("deps");
+  invalidateCache("shell_deps");
+  return res;
+}
+
+export async function repairAllSystemDeps(includeDockerImage = true): Promise<AutoCompleteDepsReport> {
+  const res = await requestJson<AutoCompleteDepsReport>("/api/system/deps/repair-all", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ include_docker_image: includeDockerImage }),
+  });
+  invalidateCache("env");
+  invalidateCache("deps");
+  invalidateCache("shell_deps");
   return res;
 }
 

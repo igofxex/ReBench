@@ -118,13 +118,14 @@ start.bat
 | `/system/llm` | 模型配置 | 管理 OpenAI Chat、OpenAI Responses 与 Anthropic 模型配置档并在线连通性测试 |
 | `/system/mcp` | MCP 工具桥 | 配置并探活 `IDA Pro`（`stdio`）或 `x64dbg`（HTTP / SSE）等外部逆向服务器 |
 | `/system/intercept` | Guard 安全策略 | 切换 `full_auto` / `balanced` / `strict` 模式、管理自定义拦截规则并审批高危操作 |
-| `/system/deps` & `/system/settings` | 依赖与系统设置 | 巡检沙箱与工具链依赖、配置 Commander 端点及执行旧库兼容迁移 |
+| `/system/deps` & `/system/settings` | 依赖与系统设置 | 巡检并一键自动补全 WSL2 及逆向工具链依赖（IDA 除外）、配置 Commander 端点及执行旧库兼容迁移 |
 
 ### 常用 CLI 参数
 
 ```bash
 rebench [flags]
 rebench version
+rebench repair-deps [-no-docker-image] [-json]
 rebench migrate -from "<源库DSN>" -to "<目标库DSN>" -mode replace|merge
 ```
 
@@ -135,6 +136,7 @@ rebench migrate -from "<源库DSN>" -to "<目标库DSN>" -mode replace|merge
 | `-workdir` | `./data/work` (`REBENCH_WORKDIR`) | 任务工作区与样本隔离根目录 |
 | `-ui-dir` | `./web/out` (`REBENCH_UI_DIR`) | 外部静态前端目录；缺省时自动回退至内嵌 `webui` |
 | `-docker` | `true` | 优先使用 Docker 隔离沙箱执行命令与验证 |
+| `-auto-deps` | `false` (`REBENCH_AUTO_DEPS`) | 启动时自动补全缺失 WSL2 与工具链依赖（IDA 除外） |
 | `-model` | `REBENCH_MODEL` | 覆盖默认 LLM 模型名称 |
 | `-max-turns` | `200` | 单个 Worker 意图的最大对话轮次 |
 | `-run-timeout` | `900s` | 单个 Worker 意图的执行超时上限 |

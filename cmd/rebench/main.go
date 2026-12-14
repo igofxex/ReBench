@@ -56,6 +56,11 @@ func main() {
 				log.Fatalf("[rebench migrate] %v", err)
 			}
 			return
+		case "repair-deps":
+			if err := runRepairDepsCommand(os.Args[2:]); err != nil {
+				log.Fatalf("[rebench repair-deps] %v", err)
+			}
+			return
 		}
 	}
 
@@ -64,6 +69,7 @@ func main() {
 	workDirDefault := envOr("REBENCH_WORKDIR", "./data/work")
 	uiDirDefault := envOr("REBENCH_UI_DIR", "./web/out")
 	modelDefault := envOr("REBENCH_MODEL", "")
+	autoDepsDefault := strings.EqualFold(os.Getenv("REBENCH_AUTO_DEPS"), "1") || strings.EqualFold(os.Getenv("REBENCH_AUTO_DEPS"), "true")
 
 	var (
 		addr        string
@@ -75,6 +81,7 @@ func main() {
 		maxTurns    int
 		runTimeout  time.Duration
 		openBrowser bool
+		autoDeps    bool
 	)
 
 	flag.StringVar(&addr, "addr", addrDefault, "HTTP listen address")
@@ -86,6 +93,7 @@ func main() {
 	flag.IntVar(&maxTurns, "max-turns", 200, "Default worker max turns per intent")
 	flag.DurationVar(&runTimeout, "run-timeout", 900*time.Second, "Default worker run timeout per intent")
 	flag.BoolVar(&openBrowser, "open", doubleClicked, "Open web UI in default browser on startup")
+	flag.BoolVar(&autoDeps, "auto-deps", autoDepsDefault, "Auto-complete missing WSL2 and RE toolchain dependencies on startup (excluding IDA)")
 	flag.Parse()
 
 	absWorkDir, err := filepath.Abs(workDir)
@@ -119,6 +127,20 @@ func main() {
 	}
 
 	envReport := sandbox.InspectEnvCached(initCtx)
+	if autoDeps {
+		log.Printf("[rebench] -auto-deps enabled: checking & installing missing WSL2/toolchain dependencies (excluding IDA)...")
+		depCtx, cancelDep := context.WithTimeout(context.Background(), 12*time.Minute)
+		depRep := sandbox.AutoCompleteDependencies(depCtx, useDocker, true, true, 0, 0)
+		cancelDep()
+		if depRep.RebootRequired {
+			log.Printf("[rebench] WARNING: WSL2 Windows features enabled; reboot Windows to finish WSL2 setup")
+		} else if !depRep.OK {
+			log.Printf("[rebench] auto-deps finished with issues: %s", depRep.Error)
+		} else {
+			log.Printf("[rebench] auto-deps complete (ready=%v)", depRep.Ready)
+		}
+		envReport = sandbox.InspectEnvCached(initCtx)
+	}
 	effectiveDocker := useDocker && envReport.DockerAvailable
 	log.Printf("[rebench] version=%s os=%s arch=%s docker_available=%v use_docker=%v",
 		Version, envReport.OS, envReport.Arch, envReport.DockerAvailable, effectiveDocker)
@@ -427,5 +449,46 @@ func runMigrateCommand(args []string) error {
 		}
 	}
 	fmt.Printf("Done in %dms.\n", report.DurationMs)
+	return nil
+}
+
+func runRepairDepsCommand(args []string) error {
+	fs := flag.NewFlagSet("repair-deps", flag.ContinueOnError)
+	var (
+		noDockerImage bool
+		asJSON        bool
+		timeout       time.Duration
+	)
+	fs.BoolVar(&noDockerImage, "no-docker-image", false, "Skip pulling ubuntu:24.04 Docker sandbox image")
+	fs.BoolVar(&asJSON, "json", false, "Print full report as JSON")
+	fs.DurationVar(&timeout, "timeout", 12*time.Minute, "Auto-completion timeout")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	rep := sandbox.AutoCompleteDependencies(ctx, !noDockerImage, true, true, 0, 0)
+	if asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+	} else {
+		fmt.Printf("ReBench Dependency Auto-Completion (os=%s, ready=%v, reboot_required=%v)\n",
+			rep.Report.OS, rep.Ready, rep.RebootRequired)
+		for _, st := range rep.Steps {
+			fmt.Printf("  - [%-15s] %-16s %s\n", st.Status, st.ID, st.Detail)
+		}
+		if rep.Output != "" {
+			fmt.Println("\n--- Execution Log ---")
+			fmt.Println(rep.Output)
+		}
+	}
+	if rep.RebootRequired {
+		return fmt.Errorf("Windows reboot required to finish enabling WSL2 features")
+	}
+	if !rep.OK {
+		return fmt.Errorf("dependency completion finished with errors: %s", rep.Error)
+	}
 	return nil
 }

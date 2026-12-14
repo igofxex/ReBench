@@ -504,6 +504,25 @@ export interface RepairDepResult {
   ok: boolean;
   output: string;
   error?: string;
+  reboot_required?: boolean;
+}
+
+export interface AutoCompleteStep {
+  id: string;
+  name: string;
+  status: "ok" | "installed" | "skipped" | "failed" | "reboot_required" | string;
+  detail: string;
+  output?: string;
+}
+
+export interface AutoCompleteDepsReport {
+  ok: boolean;
+  ready: boolean;
+  reboot_required?: boolean;
+  steps: AutoCompleteStep[];
+  output: string;
+  error?: string;
+  report: DepsReport;
 }
 
 export interface DBInspectReport {

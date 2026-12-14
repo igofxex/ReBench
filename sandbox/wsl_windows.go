@@ -5,6 +5,7 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,42 +18,65 @@ import (
 )
 
 var (
-	wslDetectOnce sync.Once
+	wslCacheMu    sync.Mutex
 	wslDistroName string
 	wslAvailable  bool
 )
 
+// InvalidateWSLCache clears the cached WSL distro detection result so subsequent
+// probes see newly installed or initialized WSL distributions.
+func InvalidateWSLCache() {
+	wslCacheMu.Lock()
+	wslDistroName = ""
+	wslAvailable = false
+	wslCacheMu.Unlock()
+}
+
 // DetectWSLDistro probes whether WSL2 is installed and returns the preferred Linux distro.
 func DetectWSLDistro(ctx context.Context) (string, bool) {
-	wslDetectOnce.Do(func() {
-		pctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		defer cancel()
-		out, err := exec.CommandContext(pctx, "wsl.exe", "-l", "-q").Output()
-		if err != nil {
-			return
+	wslCacheMu.Lock()
+	if wslAvailable && wslDistroName != "" {
+		d := wslDistroName
+		wslCacheMu.Unlock()
+		return d, true
+	}
+	wslCacheMu.Unlock()
+
+	pctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(pctx, "wsl.exe", "-l", "-q")
+	setWSLEnv(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", false
+	}
+	text := decodeUTF16OrUTF8(out)
+	var first, chosen string
+	for _, line := range strings.Split(text, "\n") {
+		name := strings.TrimSpace(strings.Trim(line, "\r\x00"))
+		if name == "" || strings.HasPrefix(strings.ToLower(name), "docker-desktop") {
+			continue
 		}
-		text := decodeUTF16OrUTF8(out)
-		var first string
-		for _, line := range strings.Split(text, "\n") {
-			name := strings.TrimSpace(strings.Trim(line, "\r\x00"))
-			if name == "" || strings.HasPrefix(strings.ToLower(name), "docker-desktop") {
-				continue
-			}
-			if first == "" {
-				first = name
-			}
-			if strings.Contains(strings.ToLower(name), "ubuntu") {
-				wslDistroName = name
-				wslAvailable = true
-				return
-			}
+		if first == "" {
+			first = name
 		}
-		if first != "" {
-			wslDistroName = first
-			wslAvailable = true
+		if strings.Contains(strings.ToLower(name), "ubuntu") {
+			chosen = name
+			break
 		}
-	})
-	return wslDistroName, wslAvailable
+	}
+	if chosen == "" {
+		chosen = first
+	}
+	if chosen == "" {
+		return "", false
+	}
+
+	wslCacheMu.Lock()
+	wslDistroName = chosen
+	wslAvailable = true
+	wslCacheMu.Unlock()
+	return chosen, true
 }
 
 func decodeUTF16OrUTF8(b []byte) string {
@@ -324,4 +348,201 @@ func prepareWindowsPTYCommand(command, runDir string) *exec.Cmd {
 		CmdLine: `cmd.exe /d /s /c "` + command + `"`,
 	}
 	return cmd
+}
+
+// EnsureWSL ensures WSL2 + an initialized Ubuntu Linux distro are available on Windows.
+// When Windows optional features need enabling or UAC elevation, it triggers elevated setup
+// and reports rebootRequired=true if Windows needs a restart before WSL can run.
+func EnsureWSL(ctx context.Context) (distro, output string, rebootRequired bool, err error) {
+	var logBuf strings.Builder
+	InvalidateWSLCache()
+	if d, ok := DetectWSLDistro(ctx); ok {
+		initOut, initErr := ensureWSLDistroInitialized(ctx, d)
+		if initOut != "" {
+			logBuf.WriteString(initOut + "\n")
+		}
+		return d, strings.TrimSpace(logBuf.String()), false, initErr
+	}
+
+	pctx, cancel := context.WithTimeout(ctx, 8*time.Minute)
+	defer cancel()
+
+	// Check if WSL platform is already active via `wsl.exe --status`.
+	statusCmd := exec.CommandContext(pctx, "wsl.exe", "--status")
+	setWSLEnv(statusCmd)
+	statusRaw, statusErr := statusCmd.CombinedOutput()
+	if statusTxt := strings.TrimSpace(decodeUTF16OrUTF8(statusRaw)); statusTxt != "" {
+		logBuf.WriteString("[wsl --status]\n" + statusTxt + "\n")
+	}
+
+	// Step 1: Attempt installing Ubuntu-24.04 (then fallback Ubuntu) without launch prompt.
+	tryDistros := []string{"Ubuntu-24.04", "Ubuntu"}
+	var lastInstallErr error
+	var lastInstallOut string
+	for _, cand := range tryDistros {
+		icmd := exec.CommandContext(pctx, "wsl.exe", "--install", "-d", cand, "--no-launch")
+		setWSLEnv(icmd)
+		rawOut, iErr := icmd.CombinedOutput()
+		txt := strings.TrimSpace(decodeUTF16OrUTF8(rawOut))
+		if txt != "" {
+			logBuf.WriteString(fmt.Sprintf("[wsl --install -d %s --no-launch]\n%s\n", cand, txt))
+		}
+		lastInstallOut = txt
+		lastInstallErr = iErr
+
+		InvalidateWSLCache()
+		if d, ok := DetectWSLDistro(pctx); ok {
+			initOut, initErr := ensureWSLDistroInitialized(pctx, d)
+			if initOut != "" {
+				logBuf.WriteString(initOut + "\n")
+			}
+			return d, strings.TrimSpace(logBuf.String()), false, initErr
+		}
+		if iErr == nil {
+			break
+		}
+	}
+
+	// Step 2: If WSL features aren't enabled yet or elevation is required, invoke elevated DISM + WSL install.
+	if statusErr != nil || lastInstallErr != nil || looksLikeElevationOrFeatureIssue(lastInstallOut) {
+		elevOut, elevReboot, elevErr := runElevatedWSLBootstrap(pctx)
+		if elevOut != "" {
+			logBuf.WriteString("[elevated wsl bootstrap]\n" + elevOut + "\n")
+		}
+		if elevReboot {
+			rebootRequired = true
+		}
+		InvalidateWSLCache()
+		if d, ok := DetectWSLDistro(pctx); ok {
+			initOut, initErr := ensureWSLDistroInitialized(pctx, d)
+			if initOut != "" {
+				logBuf.WriteString(initOut + "\n")
+			}
+			return d, strings.TrimSpace(logBuf.String()), false, initErr
+		}
+		if elevErr != nil {
+			lastInstallErr = elevErr
+		}
+	}
+
+	if rebootRequired || looksLikeRebootRequired(logBuf.String()) {
+		return "", strings.TrimSpace(logBuf.String()), true, fmt.Errorf("WSL2 features enabled; please restart Windows and re-run dependency completion")
+	}
+	if lastInstallErr != nil {
+		return "", strings.TrimSpace(logBuf.String()), false, fmt.Errorf("install WSL2 failed: %w", lastInstallErr)
+	}
+	return "", strings.TrimSpace(logBuf.String()), false, fmt.Errorf("WSL2 distro still unavailable after install attempt")
+}
+
+func ensureWSLDistroInitialized(ctx context.Context, distro string) (string, error) {
+	// Check if default non-root execution works without blocking on interactive setup.
+	chk := exec.CommandContext(ctx, "wsl.exe", "-d", distro, "--", "true")
+	setWSLEnv(chk)
+	if chk.Run() == nil {
+		return fmt.Sprintf("WSL2 distro ready: %s", distro), nil
+	}
+
+	// Configure a non-interactive default user as root so automated toolchain commands never prompt.
+	initScript := `id -u rebench >/dev/null 2>&1 || useradd -m -s /bin/bash -G sudo rebench 2>/dev/null || true
+if id -u rebench >/dev/null 2>&1; then
+  printf '%s\n' '[user]' 'default=rebench' > /etc/wsl.conf
+  echo 'rebench ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/rebench 2>/dev/null || true
+  chmod 0440 /etc/sudoers.d/rebench 2>/dev/null || true
+else
+  printf '%s\n' '[user]' 'default=root' > /etc/wsl.conf
+fi
+echo WSL_USER_INITIALIZED`
+	icmd := exec.CommandContext(ctx, "wsl.exe", "-d", distro, "-u", "root", "--", "bash", "-lc", initScript)
+	setWSLEnv(icmd)
+	out, err := icmd.CombinedOutput()
+	txt := strings.TrimSpace(decodeUTF16OrUTF8(out))
+	// Terminate distro instance briefly so /etc/wsl.conf takes effect on next command.
+	tcmd := exec.CommandContext(ctx, "wsl.exe", "--terminate", distro)
+	setWSLEnv(tcmd)
+	_ = tcmd.Run()
+	return txt, err
+}
+
+func looksLikeElevationOrFeatureIssue(s string) bool {
+	lower := strings.ToLower(s)
+	for _, kw := range []string{
+		"elevation", "administrator", "0x80070005", "0x80370102", "virtualmachineplatform",
+		"microsoft-windows-subsystem-linux", "提升", "管理员", "权限", "虚拟化",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeRebootRequired(s string) bool {
+	lower := strings.ToLower(s)
+	for _, kw := range []string{"reboot", "restart", "3010", "重新启动", "重启"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func runElevatedWSLBootstrap(ctx context.Context) (output string, rebootRequired bool, err error) {
+	tmpLog, fErr := os.CreateTemp("", "rebench-wsl-setup-*.log")
+	if fErr != nil {
+		return "", false, fErr
+	}
+	logPath := tmpLog.Name()
+	_ = tmpLog.Close()
+	defer func() { _ = os.Remove(logPath) }()
+
+	tmpPS, pErr := os.CreateTemp("", "rebench-wsl-setup-*.ps1")
+	if pErr != nil {
+		return "", false, pErr
+	}
+	psPath := tmpPS.Name()
+	defer func() { _ = os.Remove(psPath) }()
+
+	script := fmt.Sprintf(`$ErrorActionPreference = 'Continue'
+$log = %q
+function Log($m) { Add-Content -LiteralPath $log -Value $m -Encoding UTF8 }
+Log "[dism] Enabling Microsoft-Windows-Subsystem-Linux..."
+$o1 = dism.exe /online /enable-feature /featurename:Microsoft-Windows-Subsystem-Linux /all /norestart 2>&1
+$c1 = $LASTEXITCODE
+Log ($o1 | Out-String)
+Log "[dism] Enabling VirtualMachinePlatform..."
+$o2 = dism.exe /online /enable-feature /featurename:VirtualMachinePlatform /all /norestart 2>&1
+$c2 = $LASTEXITCODE
+Log ($o2 | Out-String)
+if ($c1 -eq 3010 -or $c2 -eq 3010) { Log "REBENCH_REBOOT_REQUIRED=3010" }
+wsl.exe --set-default-version 2 2>&1 | Out-String | ForEach-Object { Log $_ }
+wsl.exe --install -d Ubuntu-24.04 --no-launch 2>&1 | Out-String | ForEach-Object { Log $_ }
+if ($LASTEXITCODE -ne 0) {
+  wsl.exe --install -d Ubuntu --no-launch 2>&1 | Out-String | ForEach-Object { Log $_ }
+}
+`, logPath)
+
+	if _, wErr := tmpPS.WriteString(script); wErr != nil {
+		_ = tmpPS.Close()
+		return "", false, wErr
+	}
+	_ = tmpPS.Close()
+
+	wrapper := fmt.Sprintf(
+		`$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',%q); exit $p.ExitCode`,
+		psPath,
+	)
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", wrapper)
+	setWSLEnv(cmd)
+	wrapOut, wrapErr := cmd.CombinedOutput()
+
+	rawLog, _ := os.ReadFile(logPath)
+	combined := strings.TrimSpace(string(rawLog))
+	if wt := strings.TrimSpace(string(wrapOut)); wt != "" {
+		if combined != "" {
+			combined += "\n" + wt
+		} else {
+			combined = wt
+		}
+	}
+	return combined, looksLikeRebootRequired(combined), wrapErr
 }

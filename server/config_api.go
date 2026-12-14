@@ -188,11 +188,9 @@ func (s *Server) handleDeleteInterceptRule(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleSystemDeps(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	dbOK := s.db != nil && s.db.Pool != nil && s.db.Pool.Ping(ctx) == nil
+func (s *Server) collectDepProbeStatus(ctx context.Context) (dbOK, llmOK bool, mcpConn, mcpTotal int) {
+	dbOK = s.db != nil && s.db.Pool != nil && s.db.Pool.Ping(ctx) == nil
 
-	llmOK := false
 	if s.db != nil {
 		if p, err := s.db.GetActiveLLMProfile(ctx); err == nil && p != nil && strings.TrimSpace(p.APIKey) != "" {
 			llmOK = true
@@ -206,7 +204,6 @@ func (s *Server) handleSystemDeps(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	mcpConn, mcpTotal := 0, 0
 	if s.db != nil {
 		if srvs, err := s.db.ListMCPServers(ctx); err == nil {
 			mcpTotal = len(srvs)
@@ -217,7 +214,12 @@ func (s *Server) handleSystemDeps(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	return dbOK, llmOK, mcpConn, mcpTotal
+}
 
+func (s *Server) handleSystemDeps(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	dbOK, llmOK, mcpConn, mcpTotal := s.collectDepProbeStatus(ctx)
 	report := sandbox.CheckDependencies(ctx, dbOK, llmOK, mcpConn, mcpTotal)
 	writeJSON(w, http.StatusOK, report)
 }
@@ -230,7 +232,14 @@ func (s *Server) handleRepairDep(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
 		return
 	}
-	out, err := sandbox.RepairDependency(r.Context(), strings.TrimSpace(body.ID))
+	id := strings.TrimSpace(body.ID)
+	if id == "all" {
+		dbOK, llmOK, mcpConn, mcpTotal := s.collectDepProbeStatus(r.Context())
+		rep := sandbox.AutoCompleteDependencies(r.Context(), true, dbOK, llmOK, mcpConn, mcpTotal)
+		writeJSON(w, http.StatusOK, rep)
+		return
+	}
+	out, err := sandbox.RepairDependency(r.Context(), id)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":     false,
@@ -243,6 +252,21 @@ func (s *Server) handleRepairDep(w http.ResponseWriter, r *http.Request) {
 		"ok":     true,
 		"output": out,
 	})
+}
+
+func (s *Server) handleRepairAllDeps(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		IncludeDockerImage *bool `json:"include_docker_image"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&body)
+	includeDocker := true
+	if body.IncludeDockerImage != nil {
+		includeDocker = *body.IncludeDockerImage
+	}
+
+	dbOK, llmOK, mcpConn, mcpTotal := s.collectDepProbeStatus(r.Context())
+	rep := sandbox.AutoCompleteDependencies(r.Context(), includeDocker, dbOK, llmOK, mcpConn, mcpTotal)
+	writeJSON(w, http.StatusOK, rep)
 }
 
 func (s *Server) handleSystemDBStatus(w http.ResponseWriter, r *http.Request) {

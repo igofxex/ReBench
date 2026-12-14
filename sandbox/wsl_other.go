@@ -7,9 +7,17 @@ import (
 	"os/exec"
 )
 
+// InvalidateWSLCache is a no-op on non-Windows hosts.
+func InvalidateWSLCache() {}
+
 // DetectWSLDistro always returns false on non-Windows hosts.
 func DetectWSLDistro(_ context.Context) (string, bool) {
 	return "", false
+}
+
+// EnsureWSL is a no-op on non-Windows hosts.
+func EnsureWSL(_ context.Context) (distro, output string, rebootRequired bool, err error) {
+	return "", "WSL2 provisioning skipped (non-Windows host)", false, nil
 }
 
 // ToWSLPath returns the path unchanged on non-Windows hosts.
